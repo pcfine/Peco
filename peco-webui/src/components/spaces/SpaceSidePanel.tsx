@@ -12,7 +12,6 @@ import { SpaceMemoryTab } from "@/components/spaces/SpaceMemoryTab";
 import { SpaceOverviewTab } from "@/components/spaces/SpaceOverviewTab";
 import { SpaceLiveTasksTab } from "@/components/spaces/SpaceLiveTasksTab";
 import { SpaceTasksTab } from "@/components/spaces/SpaceTasksTab";
-import { TaskFidelityNote } from "@/components/spaces/TaskFidelityNote";
 import type {
   SpacePanelMode,
   SpacePanelVariant,
@@ -40,14 +39,7 @@ function SpaceTasksPanel({ tasks }: { tasks: UseQueryResult<Task[], Error> }) {
  */
 function PecoDispatchTasks({ wsId }: { wsId: string }) {
   const tasks = usePecoTodayTasks(wsId);
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      <TaskFidelityNote fidelity="digest" detail="派发台账，只有摘要" />
-      <div className="min-h-0 flex-1">
-        <SpaceTasksPanel tasks={tasks} />
-      </div>
-    </div>
-  );
+  return <SpaceTasksPanel tasks={tasks} />;
 }
 
 interface SpaceSidePanelProps {

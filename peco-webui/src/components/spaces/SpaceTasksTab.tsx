@@ -23,6 +23,10 @@ interface SpaceTasksTabProps {
   onRetry: () => void;
 }
 
+function teamLabel(task: Task): string {
+  return task.target_team_display_name || task.target_team_id;
+}
+
 /** 在飞任务没有终态时刻：耗时按「提交到现在」算，并标出这是进行中的一段。 */
 function durationOf(task: Task): string | null {
   const start = parseServerTimestamp(task.created_at).getTime();
@@ -72,9 +76,8 @@ export function SpaceTasksTab({
     <div className="h-full overflow-y-auto">
       {/* 列跟着面板宽度逐级出现：481 只留状态与 agent，616 再加耗时，840 以上才是六列。 */}
       <div className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-line bg-panel px-3 text-caption font-medium text-ink-faint">
-        <ConnectionStatus state={eventsState} className="mr-2 shrink-0" />
         <span className="w-36 shrink-0">状态</span>
-        <span className="w-24 shrink-0">agent</span>
+        <span className="w-36 shrink-0">agent</span>
         <span className="hidden w-32 shrink-0 @min-[840px]/panel:block">
           来源
         </span>
@@ -85,6 +88,10 @@ export function SpaceTasksTab({
           提交
         </span>
         <span className="min-w-0 flex-1">摘要</span>
+        <ConnectionStatus
+          state={eventsState}
+          className="ml-2 min-w-0 max-w-[45%]"
+        />
       </div>
       <ul>
         {tasks.map((task) => {
@@ -106,8 +113,11 @@ export function SpaceTasksTab({
                     />
                   )}
                 </span>
-                <span className="w-24 shrink-0 truncate text-sm text-ink">
-                  {task.agent_name}
+                <span
+                  className="w-36 shrink-0 truncate text-sm text-ink"
+                  title={`${teamLabel(task)}：${task.agent_name}`}
+                >
+                  {teamLabel(task)}：{task.agent_name}
                 </span>
                 <span className="hidden w-32 shrink-0 truncate font-mono text-2xs text-ink-faint @min-[840px]/panel:block">
                   {task.origin_kind}

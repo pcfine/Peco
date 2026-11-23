@@ -11,8 +11,6 @@ interface PanelShellProps {
   title: string;
   action?: ReactNode;
   isPending?: boolean;
-  /** 重取中：标题右侧给一句静态「更新中」，不闪不脉冲。 */
-  isFetching?: boolean;
   error?: unknown;
   onRetry?: () => void;
   /** 有旧数据时错误只是降透明度，不整块替换。 */
@@ -25,7 +23,6 @@ export function PanelShell({
   title,
   action,
   isPending = false,
-  isFetching = false,
   error,
   onRetry,
   hasData = false,
@@ -36,14 +33,6 @@ export function PanelShell({
     <section className="flex min-w-0 flex-col bg-panel">
       <div className="flex h-7 shrink-0 items-center gap-2 pl-3 pr-1.5">
         <h2 className="text-sm font-semibold text-ink">{title}</h2>
-        {isFetching && !isPending && (
-          <span
-            className="text-caption font-medium text-ink-faint"
-            data-testid="panel-fetching"
-          >
-            更新中
-          </span>
-        )}
         <div className="ml-auto flex items-center gap-1">{action}</div>
       </div>
       <div className="min-w-0 flex-1 p-3 pt-0">

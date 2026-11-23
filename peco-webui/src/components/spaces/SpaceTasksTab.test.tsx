@@ -17,8 +17,6 @@ const UNIT_PX = 4;
 const ROW_PADDING_PX = 12 * 2;
 /** `gap-2`。 */
 const GAP_PX = 8;
-/** 连接状态单元：8px 点 + 6px 缝 + 「未连接」3 个 12px 汉字 + `mr-2`。 */
-const STATUS_CELL_PX = 8 + 6 + 36 + 8;
 
 function task(overrides: Partial<Task> = {}): Task {
   return {
@@ -51,9 +49,9 @@ function renderTab() {
   );
 }
 
-/** 表头行：第一个子元素是连接状态，之后才是六列。 */
+/** 表头行：六列在前，连接状态排在最后，不参与列宽。 */
 function headerCells(header: HTMLElement): HTMLElement[] {
-  return Array.from(header.children).slice(1) as HTMLElement[];
+  return Array.from(header.children).slice(0, COLUMNS.length) as HTMLElement[];
 }
 
 function headerRow(): HTMLElement {
@@ -98,9 +96,9 @@ function summaryWidth(
   const fixed = visible
     .filter((name) => name !== "摘要")
     .reduce((sum, name) => sum + widths.get(name)!, 0);
-  // 可见列之外还有连接状态单元，间隙数 = 子元素数 − 1 = 可见列数。
-  const gaps = visible.length * GAP_PX;
-  return panel - ROW_PADDING_PX - STATUS_CELL_PX - fixed - gaps;
+  // 数据行只有可见列（连接状态在表头末尾，不占数据行的宽度）。
+  const gaps = (visible.length - 1) * GAP_PX;
+  return panel - ROW_PADDING_PX - fixed - gaps;
 }
 
 describe("SpaceTasksTab 的列宽档", () => {

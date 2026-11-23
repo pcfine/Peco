@@ -238,7 +238,7 @@ export function SpaceMemoryTab({
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="min-w-0 flex-1 truncate text-sm text-ink">
-                        {doc.title || "无标题"}
+                        {doc.snippet || doc.title || "无标题"}
                       </span>
                       {time && (
                         <span className="shrink-0 tabular-nums text-caption font-medium text-ink-faint">
@@ -248,8 +248,8 @@ export function SpaceMemoryTab({
                     </span>
                     <span className="flex min-w-0 items-center gap-1.5 text-2xs text-ink-faint">
                       <CategoryChip category={doc.category} />
-                      <span className="min-w-0 flex-1 truncate">
-                        {doc.snippet}
+                      <span className="min-w-0 flex-1 truncate font-mono">
+                        {doc.title || "无标题"}
                       </span>
                     </span>
                   </button>

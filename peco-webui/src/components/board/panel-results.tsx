@@ -12,7 +12,7 @@ import type { Space } from "@/types/daemon";
 const VISIBLE_ROWS = 20;
 
 export function PanelResults() {
-  const { data, error, isPending, isFetching, refetch } = useRecentResults(50);
+  const { data, error, isPending, refetch } = useRecentResults(50);
   const { data: spaces } = useSpaces();
 
   const nameOf = (wsId: string): string => {
@@ -26,7 +26,6 @@ export function PanelResults() {
     <PanelShell
       title="成果流"
       isPending={isPending}
-      isFetching={isFetching}
       error={error}
       hasData={Boolean(data)}
       onRetry={() => void refetch()}

@@ -28,7 +28,7 @@ export function latestActivityByWs(tasks: Task[]): Map<string, string> {
 
 export function PanelSpaces() {
   const { data: peco } = usePeco();
-  const { data: spaces, error, isPending, isFetching, refetch } = useSpaces();
+  const { data: spaces, error, isPending, refetch } = useSpaces();
   const { data: tasks } = usePecoTodayTasks(peco?.ws_id ?? null);
   const activity = latestActivityByWs(tasks ?? []);
 
@@ -39,7 +39,6 @@ export function PanelSpaces() {
     <PanelShell
       title="空间状态"
       isPending={isPending}
-      isFetching={isFetching}
       error={error}
       hasData={Boolean(spaces)}
       onRetry={() => void refetch()}

@@ -7,14 +7,13 @@ import { useTeams } from "@/queries/teams";
 const VISIBLE_ROWS = 4;
 
 export function PanelTeams() {
-  const { data: teams, error, isPending, isFetching, refetch } = useTeams();
+  const { data: teams, error, isPending, refetch } = useTeams();
   const rows = (teams ?? []).slice(0, VISIBLE_ROWS);
 
   return (
     <PanelShell
       title="团队概览"
       isPending={isPending}
-      isFetching={isFetching}
       error={error}
       hasData={Boolean(teams)}
       onRetry={() => void refetch()}

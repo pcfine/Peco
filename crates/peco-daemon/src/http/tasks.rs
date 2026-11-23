@@ -6,6 +6,7 @@
 //! 实时面（`/live`、`/stream`、`/cancel`）只读 Hub 内存，不碰台账：任务在飞时
 //! 完整输出只在 Hub 里，空间一关就没有了 —— 那时回落到台账的 512 字摘要。
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::db::dispatches::{self, DispatchFilter, DispatchRow};
-use crate::db::workspaces;
+use crate::db::{teams, workspaces};
 use crate::error::DaemonError;
 use crate::state::AppState;
 
@@ -48,6 +49,7 @@ pub struct TaskView {
     pub target_ws_id: String,
     pub target_work_dir: String,
     pub target_team_id: String,
+    pub target_team_display_name: String,
     pub origin_ws_id: String,
     pub origin_kind: String,
     pub agent_name: String,
@@ -63,14 +65,20 @@ pub struct TaskView {
     pub dispatch_id: Option<String>,
 }
 
-impl From<DispatchRow> for TaskView {
-    fn from(row: DispatchRow) -> Self {
+impl TaskView {
+    /// 台账行 → UI 视图
+    fn from_row(row: DispatchRow, team_names: &HashMap<String, String>) -> Self {
+        let target_team_display_name = team_names
+            .get(&row.target_team_id)
+            .cloned()
+            .unwrap_or_else(|| row.target_team_id.clone());
         Self {
             id: row.id,
             task_id: row.task_id,
             target_ws_id: row.target_ws_id,
             target_work_dir: row.target_work_dir,
             target_team_id: row.target_team_id,
+            target_team_display_name,
             origin_ws_id: row.origin_ws_id,
             origin_kind: row.origin_kind,
             agent_name: row.agent_name,
@@ -84,6 +92,16 @@ impl From<DispatchRow> for TaskView {
             dispatch_id: row.dispatch_id,
         }
     }
+}
+
+async fn team_display_names(
+    pool: &sqlx::SqlitePool,
+) -> Result<HashMap<String, String>, DaemonError> {
+    Ok(teams::list(pool)
+        .await?
+        .into_iter()
+        .map(|team| (team.id, team.display_name))
+        .collect())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -120,7 +138,12 @@ pub async fn list(
         },
     )
     .await?;
-    Ok(Json(rows.into_iter().map(TaskView::from).collect()))
+    let names = team_display_names(&state.pool).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| TaskView::from_row(row, &names))
+            .collect(),
+    ))
 }
 
 /// `GET /api/spaces/{ws_id}/tasks` —— 该空间作为 target 的台账。
@@ -140,7 +163,12 @@ pub async fn list_for_space(
         },
     )
     .await?;
-    Ok(Json(rows.into_iter().map(TaskView::from).collect()))
+    let names = team_display_names(&state.pool).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| TaskView::from_row(row, &names))
+            .collect(),
+    ))
 }
 
 /// `GET /api/tasks/{task_id}` —— task_id 是 Hub 发放的 UUID，全局唯一。
@@ -148,9 +176,10 @@ pub async fn detail(
     State(state): State<AppState>,
     UrlPath(task_id): UrlPath<String>,
 ) -> Result<Json<TaskView>, DaemonError> {
+    let names = team_display_names(&state.pool).await?;
     dispatches::get_by_task_id(&state.pool, &task_id)
         .await?
-        .map(TaskView::from)
+        .map(|row| TaskView::from_row(row, &names))
         .map(Json)
         .ok_or(DaemonError::TaskNotFound { task_id })
 }
@@ -183,7 +212,6 @@ impl From<TaskSnapshot> for LiveTaskView {
         Self {
             id: snapshot.id.to_string(),
             kind: snapshot.kind,
-            // 与台账同一套状态串：两处各写一份会让 UI 的映射表分叉。
             state: snapshot.state.as_str().to_string(),
             state_detail: snapshot.state_detail,
             progress: snapshot.progress,
@@ -300,7 +328,6 @@ fn update_frame(update: &Update) -> Result<Event, Infallible> {
 fn to_event<T: Serialize>(name: &str, payload: &T) -> Result<Event, Infallible> {
     match Event::default().event(name).json_data(payload) {
         Ok(event) => Ok(event),
-        // 序列化失败只可能来自上游 serde：留一条注释帧比 panic 掉整个连接好。
         Err(err) => {
             warn!(error = %err, "task stream payload is not serializable");
             Ok(Event::default().comment("unserializable task frame"))

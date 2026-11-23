@@ -114,8 +114,7 @@ function Column({
 }
 
 export function PanelToday({ pecoWsId }: { pecoWsId: string | null }) {
-  const { data, error, isPending, isFetching, refetch } =
-    usePecoTodayTasks(pecoWsId);
+  const { data, error, isPending, refetch } = usePecoTodayTasks(pecoWsId);
   const setDockOpen = useDockStore((state) => state.setOpen);
   const buckets = bucketToday(data ?? []);
   const total =
@@ -128,7 +127,6 @@ export function PanelToday({ pecoWsId }: { pecoWsId: string | null }) {
     <PanelShell
       title="今日任务"
       isPending={isPending}
-      isFetching={isFetching}
       error={error}
       hasData={Boolean(data)}
       onRetry={() => void refetch()}

@@ -167,6 +167,7 @@ export interface Task {
   target_ws_id: string;
   target_work_dir: string;
   target_team_id: string;
+  target_team_display_name?: string;
   origin_ws_id: string;
   origin_kind: string;
   agent_name: string;

@@ -16,14 +16,14 @@ export function ConnectionStatus({
 }) {
   return (
     <span
-      className={cn("inline-flex items-center gap-1.5", className)}
+      className={cn("inline-flex min-w-0 items-center gap-1.5", className)}
       data-sse-state={state.kind}
     >
       <span
         aria-hidden="true"
         className={cn("size-2 shrink-0 rounded-full", sseDotClass(state))}
       />
-      <span className="text-caption font-medium text-ink-faint">
+      <span className="min-w-0 truncate text-caption font-medium text-ink-faint">
         {label ? `${label} · ${sseLabel(state)}` : sseLabel(state)}
       </span>
     </span>
