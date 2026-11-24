@@ -222,7 +222,7 @@ peco-webui (React 19 前端，独立工程；产物由 daemon 同源托管，或
 - `ModelProvider` trait（async_trait）：`name()`、`generate_full(&GenerateRequest) -> GenerateResult`、`generate_stream(&GenerateRequest) -> GenerateStream`。
 - `GenerateRequest`：model、instructions、input（`InputItem` 列表）、tools（`ToolDefinition`）、tool_choice、temperature、top_p、max_output_tokens、reasoning（`ReasoningConfig`）、text（`TextFormat`）、additional_params。
 - `StreamChunk` 枚举：`BlockStart`、`TextDelta`、`ReasoningDelta`、`ToolCallDelta`、`BlockEnd`、`Usage`、`Finish`。
-- 三个 provider 完整实现：`DeepSeek`（`DEEPSEEK_API_KEY`，chat + Responses 双路径，`api` 默认 `"responses"`）、`Qwen`（`DASHSCOPE_API_KEY`，chat + Responses 双路径，`api` 默认 `"responses"`）、`OpenAI`（`OPENAI_API_KEY`，chat + Responses 双路径，`api` 默认 `"chat"`；兼容网关经 `base_url` 覆盖）。类型定义另支持 `anthropic`、`ollama`、`groq`（待实现）。
+- 四个 provider 完整实现：`DeepSeek`（`DEEPSEEK_API_KEY`，chat + Responses 双路径，`api` 默认 `"responses"`）、`Qwen`（`DASHSCOPE_API_KEY`，chat + Responses 双路径，`api` 默认 `"responses"`）、`OpenAI`（`OPENAI_API_KEY`，chat + Responses 双路径，`api` 默认 `"chat"`；兼容网关经 `base_url` 覆盖）、`Anthropic`（`ANTHROPIC_API_KEY`，`x-api-key` + `anthropic-version` 头，`api` 只有 `"anthropic"` 一种；与 `type="deepseek"` + `api="anthropic"` 共用同一份 messages 协议实现，差异收在 profile 里）。类型定义另支持 `ollama`、`groq`（待实现）。
 - **Responses 适配器**：`DeepSeekResponsesAdapter`（原生 `/responses`，端点剥离 `/v1`）与 `QwenResponsesAdapter`（百炼 OpenAI 兼容 `/responses`，端点**保留** `/v1`；reasoning 为 `summary` 摘要形态；`function_call_output` 逐对紧跟对应 `function_call`；`store=false`）。`OpenAiResponsesAdapter`（原生 `/responses`，端点保留 `/v1`；`store=false`、顶层 `instructions` 直传、`Role::Developer` 原生直传、reasoning `{effort, summary:"auto"}`、历史 `Reasoning` 不回传）。差异细节见 `docs/design/qwen-responses-design.md` 与 `docs/research/qwen-responses-research.md`。
 - Provider 配置：系统层 `$PECO_HOME/providers.toml`（或 `PECO_PROVIDERS_CONFIG`），团队层 `<team>/providers.toml`。
 
@@ -286,6 +286,14 @@ type = "openai"
 api_key = "${OPENAI_API_KEY}"
 base_url = "https://api.openai.com/v1"   # 可省略；覆盖为兼容网关地址
 # api = "chat"（默认）| "responses"
+
+[providers.anthropic]
+type = "anthropic"
+api_key = "${ANTHROPIC_API_KEY}"
+# api = "anthropic"（该类型唯一取值，可省）
+# base_url 填到协议根（`/v1` 之前）：标准风格自动补 `/v1/messages`；
+# 网关填到平台自己的路由段，如 `https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic`。
+# 本机不填时取 https://api.anthropic.com
 
 # 可选 — 内置 web_search 工具（未配置时该工具不注册）
 [web_search]
@@ -382,6 +390,7 @@ steps:
 - **注释仍用中文**，错误文案（`ProviderError` / `assert!` / `panic!` 的消息）也不改 —— 本规则只覆盖日志宏的 message 字面量。
 - **宏用短名**：文件顶部 `use tracing::{info, warn};`，调用处写 `info!` / `warn!`，不写 `tracing::info!` 全路径。
 - **打类型不打正文**：日志字段不落用户内容（对话原文、块正文），只记计数、类型、长度、id。
+- **Anthropic 协议路径的 target**：`type="deepseek"` + `api="anthropic"` 与 `type="anthropic"` 共用同一份 messages 实现，其中 20 条 `tracing` 调用的 target 统一为 `model_provider::anthropic`（常量 `TRACING_TARGET`）；`RUST_LOG=model_provider::deepseek=…` 不再命中它们，过滤与告警规则需改用（或并存）`model_provider::anthropic`。span 名（`deepseek_anthropic_*` / `anthropic_*`）与 `provider` 字段由各厂商模块自己构造，逐字不变；span 的 target 派生自构造它的模块路径，故仍带厂商段。
 - **默认级别**：daemon 启动时 `EnvFilter::try_from_env("PECO_LOG")`，缺省 `EnvFilter::new("peco_daemon=debug,warn")`（见 [main.rs](crates/peco-daemon/src/main.rs)）。daemon 内的自有库日志走各自 crate 路径（`peco_core` / `model_provider` / `knowledge_base` / `peco_daemon`），**新增自有 crate 时确认它在 `PECO_LOG` 的 directive 覆盖范围内**，否则会被默认 `warn` 吞掉或整体不可见。
 
 ## Rust Edition 与工具链

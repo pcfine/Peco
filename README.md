@@ -287,7 +287,7 @@ api_key = "${OPENAI_API_KEY}"
 base_url = "https://api.openai.com/v1"   # 可覆盖为兼容网关（vLLM/OpenRouter）
 ```
 
-Provider 类型定义支持 `deepseek`、`qwen`、`openai`、`anthropic`、`ollama`、`groq`（当前 `deepseek` / `qwen` / `openai` 有完整实现）。`deepseek` 与 `qwen` 默认走 Responses 端点，`openai` 默认走 Chat Completions；均支持 `api` 字段切换。配置支持 `${ENV_VAR}` 语法引用环境变量。
+Provider 类型定义支持 `deepseek`、`qwen`、`openai`、`anthropic`（有完整实现）、`ollama`、`groq`（待实现）。`deepseek` 与 `qwen` 默认走 Responses 端点，`openai` 默认走 Chat Completions，`anthropic` 走 Anthropic messages 协议；`deepseek` / `qwen` / `openai` 支持 `api` 字段切换，`anthropic` 的 `api` 只有 `"anthropic"` 一种。配置支持 `${ENV_VAR}` 语法引用环境变量。
 
 ### daemon.toml（可选）
 
