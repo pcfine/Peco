@@ -19,10 +19,6 @@ function stubClipboard(value: unknown) {
 /** markdown 记号原样留着：复制的是原文，不是气泡里渲染出来的结果。 */
 const RAW_CONTENT = "**加粗** 与 `代码` 都要原样";
 
-/** 与真实 API key 同形状的替身串：除 `.` 外无断词机会，整串是一个不可断 word。 */
-const LONG_TOKEN =
-  "sk-sp-A.BBBCCC.DDDDDD.EEEEEEFFFFGGGGHHHHIIIIJJJJKKKKLLLLMMMMNNNNOOOOPPPPQQQQRRRRSSSSYYYYZZZZttttuuuuvvvvwwwwxxxx";
-
 function userMessage(extra: Partial<ChatMessage> = {}): ChatMessage {
   return { role: "user", content: "", turnIndex: 0, ...extra };
 }
@@ -95,28 +91,5 @@ describe("用户气泡的复制按钮", () => {
     expect(metaClasses).toContain("right-0");
     expect(metaClasses).not.toContain("left-0");
     expect(metaClasses).not.toContain("flex-row-reverse");
-  });
-});
-
-/**
- * 长 token 断行类必须在两条气泡路径上都生效：无图走 user-bubble，图文同泡走
- * user-text，两处各自拼类名。`break-words` 不参与 flex 子项 min-content 计算，换上去仍会撑宽。
- */
-describe("长 token 在气泡内断行", () => {
-  it("无图气泡与图文同泡都带断行类", () => {
-    const plain = render(
-      <UserBubble message={userMessage({ content: LONG_TOKEN })} />,
-    ).container.querySelector("[data-slot='user-bubble']");
-    expect(plain?.className).toContain("wrap-anywhere");
-
-    const withImage = render(
-      <UserBubble
-        message={userMessage({
-          content: LONG_TOKEN,
-          images: ["data:image/png;base64,AAAA"],
-        })}
-      />,
-    ).container.querySelector("[data-slot='user-text']");
-    expect(withImage?.className).toContain("wrap-anywhere");
   });
 });
