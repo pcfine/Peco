@@ -32,14 +32,10 @@ export function MarkdownRenderer({
         "[&_code]:text-xs [&_code]:bg-muted/70 [&_code]:rounded [&_code]:px-1 [&_code]:py-0.5",
         "[&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:rounded-none",
         "[&_table]:border-collapse [&_table]:w-full [&_table]:my-2",
-        // 线色与填充必须一起定：填充带会把线压到 1.73，单靠加粗到 2px 又显笨重。
-        // 宽度退回 1px 后用 alpha 补回可辨识度（ink/25→/30，线vs填充 1.73→1.96）。
-        // ink 是主题感知令牌，同一 alpha 在明暗两侧对比度天然对称。
+        // 线色与表头填充是一对，只动一个会被对方吃掉。
         "[&_th]:border [&_th]:border-ink/30 [&_th]:px-3 [&_th]:py-1.5 [&_th]:text-left [&_th]:font-semibold",
         "[&_td]:border [&_td]:border-ink/30 [&_td]:px-3 [&_td]:py-1.5",
-        // 判断落在整行而非单个 th：行头表格 |  | 名称 | 值 | 的首列本来就是空的，
-        // 逐个 th 判断会让它掉色、表头带缺一个角。GFM 无表头语法不会生成 thead，
-        // 所以模型凑格式的空表头行才是这里唯一要排除的对象。
+        // 按整行判断，不逐个 th：行头表格的首列本来就是空的。
         "[&_thead:has(th:not(:empty))_th]:bg-ink/8",
         "[&_blockquote]:border-l-4 [&_blockquote]:border-l-muted-foreground/30 [&_blockquote]:pl-3 [&_blockquote]:text-muted-foreground [&_blockquote]:my-2",
         "[&_a]:text-primary-ink [&_a]:underline [&_a]:break-all",

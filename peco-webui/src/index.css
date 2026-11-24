@@ -30,10 +30,7 @@
   --raised: #ffffff;
   --line: #dddee1;
   --line-strong: #c3c4c9;
-  /* 气泡是面，不是线。原先 --color-bubble 直接指向 --line，
-     等于用描边明度（L .895）铺一大块文字底，亮色下压白底偏重。
-     主流聊天 UI 的消息面落在 L .94–.965（LibreChat #ececec、
-     shadcn muted #f5f5f5、Vercel muted L .94），描边才在 L .90。 */
+  /* 气泡是面不是线，不借用 --line 的描边明度。 */
   --bubble: #f1f2f5;
   --ink: #14151d;
   --ink-muted: #636572;

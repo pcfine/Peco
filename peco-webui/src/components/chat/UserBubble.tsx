@@ -25,10 +25,7 @@ const ROW_CLASS = "flex justify-start gap-1.5 max-w-full";
 /** 每行图片上限；气泡是 shrink-to-fit，宽度取正文与图片行中较宽者 */
 const MAX_IMAGES_PER_ROW = 6;
 
-/**
- * 长 token（API key、URL）在气泡内断行：`overflow-wrap: anywhere` 参与 min-content
- * 计算，气泡作为 flex 子项才能跟着收缩；`break-word` 只断字不参与宽度计算，仍会撑破。
- */
+/** `anywhere` 而非 `break-word`：只有前者参与 min-content，flex 子项才收得下去。 */
 const WRAP_CLASS = "wrap-anywhere";
 
 const TEXT_BLOCK_CLASS = `bg-primary text-primary-foreground rounded-2xl rounded-br-md px-4 py-2 text-sm max-w-full ${WRAP_CLASS}`;
