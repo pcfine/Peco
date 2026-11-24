@@ -10,10 +10,11 @@ use crate::agent::agent_config::{
 };
 use crate::agent::error::AgentError;
 use model_provider::{
-    DeepSeek, DeepSeekAnthropicAdapter, DeepSeekResponsesAdapter, GenerateRequest, GenerateResult,
-    GenerateStream, InputItem, ModelProvider, OpenAI, OpenAiResponsesAdapter,
-    QwenChatCompletionsAdapter, QwenResponsesAdapter, ReasoningConfig, ReasoningEffort,
-    SERVER_TOOL_WEB_SEARCH, SERVER_WEB_SEARCH_WIRE_NAME, ToolChoice, ToolDefinition, Usage,
+    AnthropicMessagesAdapter, DeepSeek, DeepSeekAnthropicAdapter, DeepSeekResponsesAdapter,
+    GenerateRequest, GenerateResult, GenerateStream, InputItem, ModelProvider, OpenAI,
+    OpenAiResponsesAdapter, QwenChatCompletionsAdapter, QwenResponsesAdapter, ReasoningConfig,
+    ReasoningEffort, SERVER_TOOL_WEB_SEARCH, SERVER_WEB_SEARCH_WIRE_NAME, ToolChoice,
+    ToolDefinition, Usage,
 };
 
 use serde::{Deserialize, Serialize};
@@ -557,7 +558,8 @@ fn api_mode_of(entry: &ProviderEntry) -> Option<&str> {
 ///
 /// 与 [`build_provider_with_user`] 的适配器分派同源：openai 两 API 皆支持；
 /// qwen 仅 chat completions；deepseek 仅 anthropic 兼容端点
-///（responses / chat 保守剥离）；未知 provider 名或类型不支持。
+///（responses / chat 保守剥离）；anthropic 类型缺省即 anthropic 协议，手改的
+/// 其它档位不冒认能力；未知 provider 名或类型不支持。
 /// 仅反映用户消息维度 — 工具输出图片是另一维度，各适配器另有矩阵。
 ///
 /// 注意：本判定落在 provider + API 风格这一层，不含模型能力。文本模态模型
@@ -570,6 +572,7 @@ pub fn supports_image_input_for(user_config: &UserConfig, provider_name: Option<
             "openai" => true,
             "qwen" => api_mode_of(entry).is_some_and(|a| a.eq_ignore_ascii_case("chat")),
             "deepseek" => api_mode_of(entry).is_some_and(|a| a.eq_ignore_ascii_case("anthropic")),
+            "anthropic" => api_mode_of(entry).is_none_or(|a| a.eq_ignore_ascii_case("anthropic")),
             _ => false,
         },
         None => false,
@@ -578,19 +581,20 @@ pub fn supports_image_input_for(user_config: &UserConfig, provider_name: Option<
 
 /// 解析 provider（未实例化）的服务端网页搜索能力。
 ///
-/// 与 [`build_provider_with_user`] 的适配器分派同源：只有 deepseek 的
-/// anthropic 兼容适配器实现了服务端 `web_search`，其余适配器拿不到这个工具，
-/// 开关开了也不生效。
+/// 与 [`build_provider_with_user`] 的适配器分派同源：只有 Anthropic 协议那一族
+/// （deepseek 的 anthropic 兼容适配器、anthropic 类型）实现了服务端 `web_search`，
+/// 其余适配器拿不到这个工具，开关开了也不生效。
 pub fn supports_server_web_search_for(
     user_config: &UserConfig,
     provider_name: Option<&str>,
 ) -> bool {
     let provider_name = provider_name.unwrap_or_else(|| user_config.default_provider_name());
     match user_config.provider_entry(Some(provider_name)) {
-        Some(entry) => {
-            entry.provider_type == "deepseek"
-                && api_mode_of(entry).is_some_and(|a| a.eq_ignore_ascii_case("anthropic"))
-        }
+        Some(entry) => match entry.provider_type.as_str() {
+            "deepseek" => api_mode_of(entry).is_some_and(|a| a.eq_ignore_ascii_case("anthropic")),
+            "anthropic" => api_mode_of(entry).is_none_or(|a| a.eq_ignore_ascii_case("anthropic")),
+            _ => false,
+        },
         None => false,
     }
 }
@@ -730,8 +734,27 @@ pub fn build_provider_with_user(
                 ))),
             }
         }
+        "anthropic" => {
+            // 只有一种协议实现：`api` 缺省即 anthropic；写盘期 daemon 已拒绝其它
+            // 档位，手改 toml 走到这里显式报错，避免拼写错误静默落到缺失实现。
+            match api_mode_of(entry) {
+                Some(api) if !api.eq_ignore_ascii_case("anthropic") => {
+                    return Err(AgentError::Config(format!(
+                        "unsupported api mode '{api}' for provider '{provider_name}'. \
+                         Expected 'anthropic'"
+                    )));
+                }
+                _ => {}
+            }
+            let mut provider = AnthropicMessagesAdapter::new(api_key)?;
+            if let Some(ref url) = entry.base_url {
+                provider = provider.with_base_url(url.clone());
+            }
+            Ok(Arc::new(provider))
+        }
         other => Err(AgentError::Config(format!(
-            "unsupported provider type: '{other}'. Currently supported: deepseek, qwen, openai"
+            "unsupported provider type: '{other}'. Currently supported: deepseek, qwen, openai, \
+             anthropic"
         ))),
     }
 }
@@ -924,6 +947,95 @@ mod tests {
         assert!(supports_image_input_for(&config, None));
     }
 
+    /// 能力矩阵：四种类型 × `api` 档位的完整真值表。
+    ///
+    /// `anthropic` 的 `api=None` 必须算支持（缺省即 `api_modes[0]`），而手改的
+    /// `api="chat"` 不得冒认能力。
+    #[test]
+    fn capability_arms_table() {
+        // (type, api, 图片输入, 服务端 web_search)
+        let cases: [(&str, Option<&str>, bool, bool); 12] = [
+            ("deepseek", Some("anthropic"), true, true),
+            ("deepseek", Some("ANTHROPIC"), true, true),
+            ("deepseek", Some("responses"), false, false),
+            ("deepseek", Some("chat"), false, false),
+            ("deepseek", None, false, false),
+            ("anthropic", None, true, true),
+            ("anthropic", Some("anthropic"), true, true),
+            ("anthropic", Some("ANTHROPIC"), true, true),
+            ("anthropic", Some("chat"), false, false),
+            ("qwen", Some("chat"), true, false),
+            ("qwen", None, false, false),
+            ("openai", None, true, false),
+        ];
+
+        for (provider_type, api, image, web_search) in cases {
+            let config = user_config(provider_type, entry_of(provider_type, api));
+            assert_eq!(
+                supports_image_input_for(&config, Some(provider_type)),
+                image,
+                "{provider_type} api={api:?} 图片输入判定错误"
+            );
+            assert_eq!(
+                supports_server_web_search_for(&config, Some(provider_type)),
+                web_search,
+                "{provider_type} api={api:?} 服务端搜索判定错误"
+            );
+        }
+    }
+
+    /// 图片维度的漂移安全网：预判必须与 dispatch 真正构造出的适配器一致。
+    ///
+    /// 只测 [`supports_image_input_for`] 自身会漏掉「适配器支持、预判忘了改」：
+    /// UI 显示不支持，而图片其实能直通。
+    #[test]
+    fn test_supports_image_input_matches_built_adapter() {
+        let cases: [(&str, Option<&str>); 8] = [
+            ("deepseek", Some("anthropic")),
+            ("deepseek", None),
+            ("deepseek", Some("chat")),
+            ("deepseek", Some("responses")),
+            ("anthropic", None),
+            ("anthropic", Some("ANTHROPIC")),
+            ("qwen", Some("chat")),
+            ("openai", None),
+        ];
+
+        for (provider_type, api) in cases {
+            let config = user_config(provider_type, entry_of(provider_type, api));
+            let built = build_provider_with_user(&model_config(provider_type), &config)
+                .unwrap_or_else(|e| panic!("{provider_type} api={api:?} 应能构造适配器: {e}"));
+            assert_eq!(
+                supports_image_input_for(&config, Some(provider_type)),
+                built.supports_image_input(),
+                "{provider_type} api={api:?}：预判与适配器实际能力不一致"
+            );
+        }
+    }
+
+    /// 兜底文案必须列全目录里的每个类型：新增类型时漏改文案在这里变红。
+    #[test]
+    fn unsupported_type_message_lists_every_catalog_type() {
+        use crate::config::PROVIDER_TYPES;
+
+        let config = user_config("no-such-provider", entry_of("no-such-provider", None));
+        let Err(err) = build_provider_with_user(&model_config("no-such-provider"), &config) else {
+            panic!("未知类型不应构造出适配器");
+        };
+        let AgentError::Config(message) = &err else {
+            panic!("未知类型必须是配置错误，实际：{err:?}");
+        };
+
+        assert!(message.contains("no-such-provider"), "{message}");
+        for meta in PROVIDER_TYPES {
+            assert!(
+                message.contains(meta.provider_type),
+                "兜底文案漏了 '{}'：{message}",
+                meta.provider_type
+            );
+        }
+    }
+
     // ── 服务端网页搜索能力判定 ────────────────────────────────────────────
 
     #[test]
@@ -968,12 +1080,14 @@ mod tests {
     /// 搜索、却忘了改预判」：UI 显示「不支持」，而开关其实生效。
     #[test]
     fn test_supports_server_web_search_matches_built_adapter() {
-        let cases: [(&str, Option<&str>); 5] = [
+        let cases: [(&str, Option<&str>); 7] = [
             ("deepseek", Some("anthropic")),
             ("deepseek", None),
             ("deepseek", Some("chat")),
             ("deepseek", Some("responses")),
             ("openai", None),
+            ("anthropic", None),
+            ("anthropic", Some("Anthropic")),
         ];
 
         for (provider_type, api) in cases {

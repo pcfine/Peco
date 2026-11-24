@@ -1025,11 +1025,26 @@ mod tests {
     #[test]
     fn unsupported_type_is_a_client_error() {
         let mut config = empty_config();
-        let err = apply_upsert(&mut config, &req(None, "anthropic"), None).unwrap_err();
+        let err = apply_upsert(&mut config, &req(None, "no-such-provider"), None).unwrap_err();
         assert_eq!(err.code(), "invalid_argument");
         assert_eq!(err.http_status(), StatusCode::BAD_REQUEST);
         assert!(err.to_string().contains("deepseek"), "{err}");
         assert!(config.providers.is_empty(), "校验失败不得写入任何条目");
+    }
+
+    /// `type="anthropic" + api="anthropic"` 是合法组合，落盘保留该档位。
+    #[test]
+    fn anthropic_type_accepted_with_api_anthropic() {
+        let mut config = empty_config();
+        let mut r = req(Some("claude"), "anthropic");
+        r.api_key = Some("sk-anthropic".into());
+        r.api = Some("anthropic".into());
+
+        apply_upsert(&mut config, &r, None).unwrap();
+
+        let entry = config.providers.get("claude").expect("条目必须落盘");
+        assert_eq!(entry.provider_type, "anthropic");
+        assert_eq!(entry.api.as_deref(), Some("anthropic"));
     }
 
     /// 类型不支持的 api 档位在写盘前拒绝。

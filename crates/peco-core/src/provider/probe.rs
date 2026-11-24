@@ -256,9 +256,19 @@ mod tests {
     /// 未知类型在发请求前就被拒绝，且错误信息列出合法取值。
     #[test]
     fn unsupported_type_rejected_before_request() {
-        let msg = build_user_config(&target("anthropic", Some("sk-x"), None)).unwrap_err();
+        let msg = build_user_config(&target("no-such-provider", Some("sk-x"), None)).unwrap_err();
         assert!(msg.contains("不支持的 provider 类型"), "{msg}");
         assert!(msg.contains("deepseek"), "{msg}");
+    }
+
+    /// anthropic 是合法类型：探针配置必须能构出来（不发请求，只验构建）。
+    #[test]
+    fn anthropic_probe_builds() {
+        let cfg = build_user_config(&target("anthropic", Some("sk-x"), None)).unwrap();
+        let entry = cfg.provider_entry(Some("anthropic")).unwrap();
+        assert_eq!(entry.provider_type, "anthropic");
+        assert!(entry.api.is_none(), "api 缺省即 anthropic 协议");
+        assert!(entry.base_url.is_none(), "base_url 缺省走适配器默认地址");
     }
 
     /// 空 key 直接拒绝 — 不发无谓请求。

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use axum::http::Method;
 use peco_core::config::{
-    LlmApiParams, McpConfig, ProviderEntry, ProvidersConfig, SystemConfig, UserConfig,
+    LlmApiParams, McpConfig, PROVIDER_TYPES, ProviderEntry, ProvidersConfig, SystemConfig,
+    UserConfig,
 };
 use peco_daemon::space::peco::PECO_TEAM_ID;
 use serde_json::{Value, json};
@@ -451,7 +452,7 @@ async fn unsupported_type_is_400_and_writes_nothing() {
     let reply = put_provider(
         &env,
         "research",
-        json!({"name": "gateway", "type": "anthropic", "api_key": "sk"}),
+        json!({"name": "gateway", "type": "no-such-provider", "api_key": "sk"}),
     )
     .await;
     assert_eq!(reply.status, 400, "body={}", reply.body);
@@ -469,7 +470,7 @@ async fn unsupported_type_is_400_and_writes_nothing() {
     let draft = env
         .post(
             "/api/teams/research/providers/test",
-            json!({"type": "anthropic", "api_key": "sk", "default_model": "x"}),
+            json!({"type": "no-such-provider", "api_key": "sk", "default_model": "x"}),
         )
         .await;
     assert_eq!(draft.status, 400, "body={}", draft.body);
@@ -627,7 +628,16 @@ async fn types_catalog_is_served_under_the_team() {
         .filter_map(|item| item["provider_type"].as_str())
         .collect();
     assert!(types.contains(&"deepseek"), "body={}", reply.body);
-    assert!(!types.contains(&"anthropic"), "body={}", reply.body);
+    // 目录是单一真相源：类型数必须与 core 目录一致，且逐条都在响应里。
+    let catalog: Vec<&str> = PROVIDER_TYPES.iter().map(|m| m.provider_type).collect();
+    assert_eq!(types.len(), catalog.len(), "body={}", reply.body);
+    for provider_type in catalog {
+        assert!(
+            types.contains(&provider_type),
+            "目录类型 '{provider_type}' 不在响应里：{}",
+            reply.body
+        );
+    }
 }
 
 /// 打开团队空间时，生效配置里的条目来自 Peco 层（key / 地址 / 模型三个字段）。

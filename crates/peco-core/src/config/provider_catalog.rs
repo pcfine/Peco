@@ -8,6 +8,9 @@
 //
 // 消费方：配置 UI（表单默认值）与连接测试端点。
 
+use model_provider::providers::anthropic::{
+    ANTHROPIC_API_BASE_URL, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_5, CLAUDE_SONNET_4_5,
+};
 use model_provider::providers::deepseek::{DEEPSEEK_API_BASE_URL, DEEPSEEK_FLASH};
 use model_provider::providers::openai::{
     OPENAI_API_BASE_URL, OPENAI_GPT5_1, OPENAI_GPT5_2, OPENAI_GPT5_MINI,
@@ -59,6 +62,15 @@ pub const PROVIDER_TYPES: &[ProviderTypeMeta] = &[
         api_modes: &["chat", "responses"],
         suggested_models: &[OPENAI_GPT5_2, OPENAI_GPT5_1, OPENAI_GPT5_MINI],
         default_model: OPENAI_GPT5_2,
+    },
+    // 追加在末尾：新建表单默认取 `types[0]`，插前面会把默认类型改成 anthropic。
+    ProviderTypeMeta {
+        provider_type: "anthropic",
+        display_name: "Anthropic（Claude）",
+        default_base_url: ANTHROPIC_API_BASE_URL,
+        api_modes: &["anthropic"],
+        suggested_models: &[CLAUDE_OPUS_4_5, CLAUDE_SONNET_4_5, CLAUDE_HAIKU_4_5],
+        default_model: CLAUDE_SONNET_4_5,
     },
 ];
 
@@ -129,7 +141,9 @@ mod tests {
     /// 未知类型不产生元信息（UI 据此拒绝非法输入）。
     #[test]
     fn unknown_provider_type_has_no_meta() {
-        assert!(provider_type_meta("anthropic").is_none());
+        assert!(provider_type_meta("no-such-provider").is_none());
+        assert!(is_supported_provider_type("anthropic"));
+        assert!(provider_type_meta("anthropic").is_some());
         assert!(!is_supported_provider_type("ollama"));
         assert!(is_supported_provider_type("DeepSeek"));
     }
@@ -180,6 +194,25 @@ mod tests {
                 built.err()
             );
         }
+    }
+
+    /// 存量 `type="deepseek" + api="anthropic"` 的写盘门禁：档位声明不得被删。
+    #[test]
+    fn deepseek_api_modes_keep_anthropic() {
+        let deepseek = provider_type_meta("deepseek").expect("deepseek 目录必须存在");
+        assert!(
+            deepseek.api_modes.contains(&"anthropic"),
+            "deepseek api_modes={:?}",
+            deepseek.api_modes
+        );
+
+        // 新类型只开一种协议实现：列 chat / responses 会让写盘期通过、构建期才炸。
+        let anthropic = provider_type_meta("anthropic").expect("anthropic 目录必须存在");
+        assert_eq!(anthropic.api_modes, &["anthropic"]);
+        assert_eq!(anthropic.default_base_url, ANTHROPIC_API_BASE_URL);
+
+        // 新建表单默认取 `types[0]`，追加在末尾才能保持「默认仍是 deepseek」。
+        assert_eq!(PROVIDER_TYPES[0].provider_type, "deepseek");
     }
 
     /// 目录默认模型必须落在各自类型的建议模型列表内（UI 预填值可选）。
