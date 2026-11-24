@@ -1501,10 +1501,14 @@ export function ChatView({
         data-slot="message-scroller"
         // 取消已投递、收尾尚未发生：在途气泡仍在被服务端改写
         aria-busy={cancelling ? "true" : undefined}
-        className="flex flex-1 flex-col overflow-y-auto pr-2"
+        // 一个轴可滚动时，另一轴即使未声明也会被算成可滚动：长 token 撑宽就长出
+        // 横向滚动条。横向溢出该由气泡自己断行消化，这一层只裁残余。
+        className="flex flex-1 flex-col overflow-y-auto overflow-x-hidden pr-2"
       >
-        {/* my-auto 而非 justify-center：flex 列溢出时自动外边距归零，首条仍能滚到顶 */}
-        <div data-slot="message-list" className="my-auto w-full space-y-4">
+        {/* my-auto 而非 justify-center：flex 列溢出时自动外边距归零，首条仍能滚到顶。
+            间距取 24px 与 MessageMeta 行高同值：那行是绝对定位、不占布局，靠这段间距
+            吸收；小于行高就会压到下一条气泡上，既遮图标又抢它顶边的点击。 */}
+        <div data-slot="message-list" className="my-auto w-full space-y-6">
           {onLoadEarlier && hasMore && (
             <div className="flex justify-center">
               <Button
@@ -1917,7 +1921,9 @@ function ChatBubble({ message }: { message: ChatMessage }) {
         {message.summary && (
           // hover 归档分隔条展示摘要正文
           <div
-            className="bg-popover text-popover-foreground border absolute top-full left-1/2 z-10 mt-2 hidden max-h-64 max-w-md -translate-x-1/2 overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap shadow-md group-hover:block"
+            // 固定宽度上界在窄面板下会越出滚动容器、被 overflow-x-hidden 裁掉；
+            // min() 让上界跟着包含块收缩，28rem 只是宽面板下的上限
+            className="bg-popover text-popover-foreground border absolute top-full left-1/2 z-10 mt-2 hidden max-h-64 max-w-[min(28rem,100%)] -translate-x-1/2 overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap shadow-md group-hover:block"
             role="tooltip"
           >
             <p className="text-muted-foreground mb-2 font-medium">归档摘要</p>
@@ -1942,7 +1948,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
   if (message.role === "agent-call") {
     return (
       <div className="flex gap-2 items-start">
-        <div className="bg-accent rounded-2xl rounded-bl-md px-4 py-2 text-sm border border-accent-foreground/10 max-w-[80%]">
+        <div className="bg-accent rounded-2xl rounded-bl-md px-4 py-2 text-sm border border-accent-foreground/10 max-w-[80%] wrap-anywhere">
           <p className="font-medium text-xs text-muted-foreground">
             🤖 子 Agent: {message.agentName}
           </p>

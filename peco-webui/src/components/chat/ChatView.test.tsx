@@ -106,12 +106,14 @@ describe("消息区垂直锚定", () => {
     const list = scroller.querySelector("[data-slot='message-list']");
     expect(list).not.toBeNull();
     expect(hasClass(list as Element, "my-auto")).toBe(true);
-    expect(hasClass(list as Element, "space-y-4")).toBe(true);
+    // 只守「间距挂在 message-list 上」这一条：具体值会随 hover 行的行高调整，
+    // 写死数字就变成改动探测器而不是回归探测器。
+    expect((list as Element).className).toMatch(/\bspace-y-/);
 
     // 居中靠 flex 列 + margin-block:auto；滚动容器自身不再带间距
     expect(hasClass(scroller, "flex")).toBe(true);
     expect(hasClass(scroller, "flex-col")).toBe(true);
-    expect(hasClass(scroller, "space-y-4")).toBe(false);
+    expect(scroller.className).not.toMatch(/\bspace-y-/);
     expect(hasClass(scroller, "justify-center")).toBe(false);
   });
 
