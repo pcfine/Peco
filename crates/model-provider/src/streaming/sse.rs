@@ -509,24 +509,27 @@ impl<R: RetryPolicy> StreamingEventSource<R> {
     }
 }
 
-/// 从存储的请求组件构建 response future。
+/// 构建一次连接请求。
 ///
-/// 从零构建 `reqwest::Request`，并可为重连尝试
-/// 选择性设置 `Last-Event-Id` 头部。
-fn create_response_future(
+/// `auth_header` 为空表示不发 `Authorization`：只带 `x-api-key` 的适配器
+/// （Anthropic 标准形态）靠这条分支把鉴权放进 `extra_headers`。
+fn build_request(
     client: &reqwest::Client,
     url: &str,
     body: &[u8],
     auth_header: &str,
     last_event_id: Option<&str>,
     extra_headers: &[(http::HeaderName, http::HeaderValue)],
-) -> ResponseFuture {
+) -> Result<reqwest::Request, reqwest::Error> {
     let mut request_builder = client
         .post(url)
-        .header("Authorization", auth_header)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
         .body(body.to_vec());
+
+    if !auth_header.is_empty() {
+        request_builder = request_builder.header("Authorization", auth_header);
+    }
 
     // 为重连设置 Last-Event-Id
     if let Some(id) = last_event_id
@@ -540,7 +543,20 @@ fn create_response_future(
         request_builder = request_builder.header(name.clone(), value.clone());
     }
 
-    let request = match request_builder.build() {
+    request_builder.build()
+}
+
+/// 把 [`build_request`] 塞进 async future，失败在 poll 时才暴露。
+fn create_response_future(
+    client: &reqwest::Client,
+    url: &str,
+    body: &[u8],
+    auth_header: &str,
+    last_event_id: Option<&str>,
+    extra_headers: &[(http::HeaderName, http::HeaderValue)],
+) -> ResponseFuture {
+    let request = match build_request(client, url, body, auth_header, last_event_id, extra_headers)
+    {
         Ok(req) => req,
         Err(e) => return Box::pin(async move { Err(e) }),
     };
@@ -823,6 +839,67 @@ impl<R: RetryPolicy> Stream for StreamingEventSource<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Authorization` 只在 `auth_header` 非空时设置：6 个既有适配器传的
+    /// `Bearer …` 恒非空（语义逐字不变），Anthropic 标准形态传空串 +
+    /// `x-api-key` 进 `extra_headers`。
+    #[test]
+    fn sse_authorization_only_when_non_empty() {
+        let client = reqwest::Client::new();
+        let version = (
+            http::HeaderName::from_static("anthropic-version"),
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+
+        // 用例 1：非空 auth ⇒ 照旧发 Authorization
+        let request = build_request(
+            &client,
+            "http://127.0.0.1:9/v1/messages",
+            b"{}",
+            "Bearer k",
+            None,
+            std::slice::from_ref(&version),
+        )
+        .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer k"
+        );
+        assert!(request.headers().get("x-api-key").is_none());
+
+        // 用例 2：空 auth ⇒ 一个空值的 Authorization 都不许出现
+        let api_key = (
+            http::HeaderName::from_static("x-api-key"),
+            http::HeaderValue::from_static("sk-anthropic"),
+        );
+        let request = build_request(
+            &client,
+            "http://127.0.0.1:9/v1/messages",
+            b"{}",
+            "",
+            None,
+            &[api_key, version],
+        )
+        .unwrap();
+        assert!(
+            request.headers().get("authorization").is_none(),
+            "空 auth 不得设置 Authorization"
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("x-api-key")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "sk-anthropic"
+        );
+    }
 
     #[test]
     fn test_exponential_backoff_first_retry() {

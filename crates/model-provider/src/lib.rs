@@ -52,6 +52,10 @@ use async_trait::async_trait;
 
 pub use error::{ApiErrorKind, ClassifiedError, ProviderError, classify_api_error};
 pub use generate_stream::GenerateStream;
+pub use providers::anthropic::{
+    ANTHROPIC_API_BASE_URL, ANTHROPIC_PROFILE, AnthropicMessagesAdapter, AnthropicProfile,
+    AuthStyle, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_5, CLAUDE_SONNET_4_5, EndpointStyle,
+};
 pub use providers::deepseek::{
     DEEPSEEK_API_BASE_URL, DeepSeek, DeepSeekAnthropicAdapter, DeepSeekChatCompletionsAdapter,
     DeepSeekResponsesAdapter,

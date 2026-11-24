@@ -6,10 +6,15 @@
 mod chat_common;
 mod responses_common;
 
+pub mod anthropic;
 pub mod deepseek;
 pub mod openai;
 pub mod qwen;
 
+pub use anthropic::{
+    ANTHROPIC_API_BASE_URL, ANTHROPIC_PROFILE, AnthropicMessagesAdapter, AnthropicProfile,
+    AuthStyle, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_5, CLAUDE_SONNET_4_5, EndpointStyle,
+};
 pub use deepseek::{
     DeepSeek, DeepSeekAnthropicAdapter, DeepSeekChatCompletionsAdapter, DeepSeekResponsesAdapter,
 };

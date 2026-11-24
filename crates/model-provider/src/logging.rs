@@ -162,16 +162,97 @@ pub(crate) fn truncate_data_uris(body: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// 测试共用的 `tracing` 输出捕获与一次性假端点。
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use std::io;
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::fmt::MakeWriter;
 
+    /// 把 tracing 输出收集到内存里，供断言检查。
+    #[derive(Clone, Default)]
+    pub(crate) struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureWriter {
+        pub(crate) fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    impl io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// 把 `filter` 命中的日志收进内存，并设为当前线程的默认订阅器。
+    ///
+    /// guard 必须活到断言结束：drop 之后新日志不再进捕获。
+    pub(crate) fn capture_logs(filter: &str) -> (CaptureWriter, tracing::subscriber::DefaultGuard) {
+        let capture = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (capture, guard)
+    }
+
+    /// 启动一个只服务一次请求的假端点，返回其 base_url。
+    ///
+    /// 固定回 401 + `x-request-id` 头，用于验证错误路径的日志字段。
+    pub(crate) async fn spawn_once_401() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // 请求很小，一次读取足以让客户端完成发送。
+            let mut buf = vec![0u8; 16 * 1024];
+            let _ = socket.read(&mut buf).await;
+
+            let body = r#"{"error":{"message":"invalid api key"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\n\
+                 Content-Type: application/json\r\n\
+                 x-request-id: srv-req-9f8e7d\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        format!("http://{addr}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tracing_subscriber::EnvFilter;
+
+    use super::test_support::{CaptureWriter, spawn_once_401};
     use super::*;
     use crate::response::{Content, ContentPart, GenerateRequest, Role};
     use crate::{DeepSeek, ModelProvider, ProviderError};
@@ -199,65 +280,6 @@ mod tests {
 
     /// 出现在请求里的密钥；日志中一旦出现即视为泄漏。
     const SECRET_API_KEY: &str = "sk-donotleak-abcdef123456";
-
-    /// 把 tracing 输出收集到内存里，供断言检查。
-    #[derive(Clone, Default)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl CaptureWriter {
-        fn contents(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
-        }
-    }
-
-    impl io::Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// 启动一个只服务一次请求的假端点，返回其 base_url。
-    ///
-    /// 固定回 401 + `x-request-id` 头，用于验证错误路径的日志字段。
-    async fn spawn_once_401() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            // 请求很小，一次读取足以让客户端完成发送。
-            let mut buf = vec![0u8; 16 * 1024];
-            let _ = socket.read(&mut buf).await;
-
-            let body = r#"{"error":{"message":"invalid api key"}}"#;
-            let response = format!(
-                "HTTP/1.1 401 Unauthorized\r\n\
-                 Content-Type: application/json\r\n\
-                 x-request-id: srv-req-9f8e7d\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-            let _ = socket.shutdown().await;
-        });
-
-        format!("http://{addr}")
-    }
 
     fn sample_request(model: &str) -> GenerateRequest {
         GenerateRequest {
