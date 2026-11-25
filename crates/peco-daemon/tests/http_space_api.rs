@@ -7,6 +7,7 @@ use std::path::Path;
 
 use peco_daemon::db;
 use peco_daemon::db::dispatches;
+use peco_daemon::space::bootstrap::bootstrap_peco;
 use peco_daemon::space::manifest::MANIFEST_FILE;
 use peco_daemon::space::peco::PECO_TEAM_ID;
 use serde_json::json;
@@ -424,6 +425,49 @@ async fn close_is_rejected_with_two_dispatch_tasks_inflight() {
         json!("open"),
         "门槛不通过不得关闭空间"
     );
+}
+
+#[tokio::test]
+async fn the_reserved_space_guard_precedes_the_inflight_gate() {
+    let env = new_env(&["research"]).await;
+    bootstrap_peco(&env.env).await;
+    let peco_ws = env.env.peco.ws_id.clone();
+    assert_eq!(
+        env.insert_dispatch(&peco_ws, "busy", "dispatch_to_workspace", "peco", "working")
+            .await,
+        1
+    );
+    let inflight = dispatches::inflight_counts(&env.pool, &peco_ws, &peco_ws)
+        .await
+        .unwrap();
+    assert_eq!(inflight.total(), 1, "播种的行必须算在飞：{inflight:?}");
+
+    let reply = env
+        .post(&format!("/api/spaces/{peco_ws}/close"), json!({}))
+        .await;
+
+    assert_eq!(reply.status, 400, "body={}", reply.body);
+    assert_eq!(reply.code(), "reserved_space", "body={}", reply.body);
+    let task_state: String =
+        sqlx::query_scalar("SELECT task_state FROM d_dispatches WHERE task_id = ?")
+            .bind("busy")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        task_state, "working",
+        "拒绝必须早于门槛：台账不得被改成 orphan"
+    );
+    assert_eq!(
+        db::workspaces::by_id(&env.pool, &peco_ws)
+            .await
+            .unwrap()
+            .expect("拒绝后空间行必须还在")
+            .closed_at,
+        None,
+        "保留空间不得被写 closed_at"
+    );
+    assert!(env.is_open(&peco_ws).await, "拒绝必须早于实例表：实例还在");
 }
 
 /// P1-9 ○2：只有一条外来在飞 ⇒ 同样 `409`（`inflight_foreign>=1`、`dispatch==0`）；
@@ -854,6 +898,66 @@ async fn rebinding_a_space_to_the_reserved_peco_team_is_400() {
         marker_before,
         "被拒的改绑不得改 marker"
     );
+}
+
+#[tokio::test]
+async fn rebinding_the_reserved_peco_space_is_400() {
+    let env = new_env(&["research", "writing"]).await;
+    bootstrap_peco(&env.env).await;
+    let peco_ws = env.env.peco.ws_id.clone();
+
+    let reply = env
+        .patch(
+            &format!("/api/spaces/{peco_ws}"),
+            json!({"team_id": "writing"}),
+        )
+        .await;
+
+    assert_eq!(reply.status, 400, "body={}", reply.body);
+    assert_eq!(reply.code(), "invalid_argument");
+    let row_team: String = sqlx::query_scalar("SELECT team_id FROM workspaces WHERE id = ?")
+        .bind(&peco_ws)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(row_team, PECO_TEAM_ID, "被拒的改绑不得改 DB 行");
+
+    let work_dir = env.work_dir("rebind");
+    let created = env
+        .post(
+            "/api/spaces",
+            json!({"work_dir": work_dir.to_string_lossy(), "team_id": "research"}),
+        )
+        .await;
+    assert_eq!(created.status, 201, "body={}", created.body);
+    let ws_id = ws_id_of(&created);
+
+    let rebound = env
+        .patch(
+            &format!("/api/spaces/{ws_id}"),
+            json!({"team_id": "writing"}),
+        )
+        .await;
+    assert_eq!(rebound.status, 200, "body={}", rebound.body);
+    assert_eq!(rebound.body["team_id"], json!("writing"));
+
+    let renamed = env
+        .patch(
+            &format!("/api/spaces/{peco_ws}"),
+            json!({"label": "管家", "exit_policy": "keep"}),
+        )
+        .await;
+    assert_eq!(renamed.status, 200, "body={}", renamed.body);
+    assert_eq!(renamed.body["label"], json!("管家"));
+    assert_eq!(renamed.body["exit_policy"], json!("keep"));
+    let (row_label, row_exit_policy): (Option<String>, String) =
+        sqlx::query_as("SELECT label, exit_policy FROM workspaces WHERE id = ?")
+            .bind(&peco_ws)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(row_label.as_deref(), Some("管家"), "label 必须落库");
+    assert_eq!(row_exit_policy, "keep", "exit_policy 必须落库");
 }
 
 /// 列表里按 `ws_id` 挑一行：清单接口的断言不该依赖行序。

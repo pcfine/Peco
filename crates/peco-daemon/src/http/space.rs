@@ -278,6 +278,12 @@ pub async fn update(
         });
     }
     if let Some(team_id) = request.team_id.as_deref() {
+        // 换根要重建实例，而保留空间永不关闭：改绑出去就再也没有纠正的窗口。
+        if state.env.peco.is_peco_space(&ws_id) && row.team_id != team_id {
+            return Err(DaemonError::InvalidArgument {
+                message: format!("space '{ws_id}' is reserved; its team is managed by bootstrap"),
+            });
+        }
         // 改绑到 Peco 同样被拒：保留空间的身份由引导独占，接管的目录会跟它抢
         // 同一个团队能力根。
         if team_id == PECO_TEAM_ID {
