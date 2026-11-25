@@ -68,8 +68,8 @@ pub struct SpaceView {
     pub closed_at: Option<String>,
     /// 最近一次成功打开的时刻；从未打开过为 `null`。
     pub last_opened_at: Option<String>,
-    /// Peco 默认空间不可删除（`DELETE` 返回 400 `reserved_space`）：
-    /// 前端据此隐藏删除按钮，只留关闭。
+    /// Peco 默认空间既不可关闭也不可删除（`POST /close` 与 `DELETE` 都返回 400
+    /// `reserved_space`）：前端据此同时隐藏关闭与删除两个按钮。
     pub reserved: bool,
     /// 门槛口径的两个计数，与 close 返回的 409 同一来源。
     pub inflight_dispatch: i64,

@@ -40,6 +40,13 @@ pub async fn close_workspace(
     ws_id: &str,
     force: bool,
 ) -> Result<CloseOutcome, DaemonError> {
+    // 判定先于查行（与 `trash`/`purge` 同序）、也早于门槛：同一件事只有一种错误码。
+    if env.peco.is_peco_space(ws_id) {
+        return Err(DaemonError::ReservedSpace {
+            ws_id: ws_id.to_string(),
+        });
+    }
+
     let row =
         workspaces::by_id(&env.pool, ws_id)
             .await?

@@ -31,8 +31,7 @@ pub struct PecoIdentity {
 impl PecoIdentity {
     /// 该 `ws_id` 是不是 Peco 自己的空间。
     ///
-    /// 「保留空间不可删」与「清单只注入 Peco 空间」共用这一处判定：两边各写一份
-    /// 字面量比较，改一处就会漏另一处。
+    /// 不可关、不可删、清单注入三处共用：别处另写一份字面量比较就会漏。
     pub fn is_peco_space(&self, ws_id: &str) -> bool {
         ws_id == self.ws_id
     }

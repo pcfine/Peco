@@ -1,4 +1,4 @@
-//! Peco 默认空间的启动引导：幂等、坏团队不阻塞其它空间、保留空间不可删。
+//! Peco 默认空间的启动引导：幂等、坏团队不阻塞其它空间、保留空间不可关也不可删。
 //!
 //! 「幂等」在这里不是「跑两遍不报错」，而是「跑两遍后用户的改动还在、索引仍只有
 //! 一行」—— 覆盖式安装与每次新建身份都能让前者变绿而后者变红。
@@ -227,12 +227,8 @@ async fn a_broken_peco_team_does_not_block_other_spaces() {
     assert!(env.is_open(&ws_id).await, "其它空间仍必须能打开");
 }
 
-/// Peco 空间可以关闭，但不能删除；普通空间不受影响。
-///
-/// 变异方法：删掉 `purge_workspace` 的保留判定，DELETE 会走完删除流程返回 200
-/// → 状态码与 code 断言变红。
 #[tokio::test]
-async fn the_peco_space_cannot_be_deleted_but_can_be_closed() {
+async fn the_peco_space_can_be_neither_closed_nor_deleted() {
     let env = new_env(&["research"]).await;
     bootstrap_peco(&env.env).await;
     let normal = env.open_space("alpha", "research").await;
@@ -244,7 +240,11 @@ async fn the_peco_space_cannot_be_deleted_but_can_be_closed() {
         .iter()
         .find(|view| view["ws_id"] == json!("ws_peco"))
         .expect("Peco 空间必须在列表里");
-    assert_eq!(peco_row["reserved"], json!(true), "前端据此隐藏删除按钮");
+    assert_eq!(
+        peco_row["reserved"],
+        json!(true),
+        "前端据此同时隐藏关闭与删除按钮"
+    );
     let other = items
         .iter()
         .find(|view| view["ws_id"] == json!(normal))
@@ -263,12 +263,39 @@ async fn the_peco_space_cannot_be_deleted_but_can_be_closed() {
     );
 
     let closed = env.post("/api/spaces/ws_peco/close", json!({})).await;
-    assert_eq!(closed.status, 200, "body={}", closed.body);
+    assert_eq!(closed.status, 400, "body={}", closed.body);
+    assert_eq!(closed.code(), "reserved_space");
+    let after_close = workspaces::by_id(&env.pool, "ws_peco")
+        .await
+        .unwrap()
+        .expect("拒绝关闭后空间行必须还在");
+    assert_eq!(after_close.closed_at, None, "保留空间不得被写 closed_at");
+    assert!(env.is_open("ws_peco").await, "拒绝必须早于实例表：实例还在");
+
+    // `force` 只放宽在飞门槛，不放宽身份守卫。
+    let forced = env
+        .post("/api/spaces/ws_peco/close", json!({"force": true}))
+        .await;
+    assert_eq!(forced.status, 400, "body={}", forced.body);
+    assert_eq!(forced.code(), "reserved_space");
+    let after_force = workspaces::by_id(&env.pool, "ws_peco")
+        .await
+        .unwrap()
+        .expect("拒绝强制关闭后空间行必须还在");
+    assert_eq!(
+        after_force.closed_at, None,
+        "强制关闭同样不得给保留空间写 closed_at"
+    );
+    assert!(env.is_open("ws_peco").await, "强制关闭后实例必须还活着");
 
     let deleted_again = env.delete("/api/spaces/ws_peco").await;
     assert_eq!(deleted_again.code(), "reserved_space");
 
-    // 守卫不能写成「一律拒绝」：普通空间仍可删除。
+    // 对照组：普通空间两条路都通。
+    let closed_normal = env
+        .post(&format!("/api/spaces/{normal}/close"), json!({}))
+        .await;
+    assert_eq!(closed_normal.status, 200, "body={}", closed_normal.body);
     let purged = env.delete(&format!("/api/spaces/{normal}")).await;
     assert_eq!(purged.status, 200, "body={}", purged.body);
 }

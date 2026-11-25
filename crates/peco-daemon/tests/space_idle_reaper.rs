@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::db::conversations;
+use peco_daemon::space::bootstrap::bootstrap_peco;
 use peco_daemon::space::peco::PecoIdentity;
 use peco_daemon::wake::deliver::WakeDelivery;
 use peco_daemon::wake::pump::WakePump;
@@ -472,4 +473,36 @@ async fn b6_the_reaper_and_the_drain_converge_without_fighting() {
 
     peco_daemon::shutdown::drain(&state).await;
     assert!(!env.hub.is_open(&work_dir), "drain 必须拆掉这个实例");
+}
+
+/// 对照组：同拍的普通空间必须照常被关掉，否则「一律不关」的实现也通过。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reserved_peco_space_is_never_reaped() {
+    let env = new_env(&["research"]).await;
+    bootstrap_peco(&env.env).await;
+    let peco_ws = env.env.peco.ws_id.clone();
+    assert_eq!(peco_ws, "ws_peco", "引导写下的 marker 必须派生出保留 id");
+    assert!(env.is_open(&peco_ws).await, "引导必须把 Peco 空间打开");
+
+    let normal = open_space(&env, "alpha").await;
+    let reaper = env.reaper(&Arc::new(ChatActiveRuns::new()));
+    backdate(&env, &peco_ws, 31).await;
+    backdate(&env, &normal, 31).await;
+
+    let report = reaper.reap_once().await;
+    assert_eq!(report.skipped_reserved, 1, "保留空间按身份跳过：{report:?}");
+    assert_eq!(report.scanned, 1, "只有对照组进了判定：{report:?}");
+    assert_eq!(report.closed, 1, "对照组必须照常被关：{report:?}");
+
+    assert!(
+        closed_at(&env, &normal).await.is_some(),
+        "对照组要真的落 closed_at"
+    );
+    assert!(!env.is_open(&normal).await, "对照组要真的析构实例");
+    assert!(env.is_open(&peco_ws).await, "保留空间实例必须还活着");
+    assert_eq!(
+        closed_at(&env, &peco_ws).await,
+        None,
+        "回收器不得给保留空间写 closed_at"
+    );
 }

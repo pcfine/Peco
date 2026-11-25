@@ -88,7 +88,10 @@ pub enum DaemonError {
     #[error("workspace '{ws_id}' is indexed but not open; open it before using its agents")]
     SpaceNotOpen { ws_id: String },
 
-    #[error("space '{ws_id}' is reserved and cannot be deleted; close it instead")]
+    /// 保留空间（Peco）永远开着：文案只陈述这条不变量，不给动作建议。
+    #[error(
+        "space '{ws_id}' is reserved: it is Peco's own space and stays open for the life of the daemon"
+    )]
     ReservedSpace { ws_id: String },
 
     /// 空间在回收站里：行还在，但它已经不接受打开与派发。
@@ -500,5 +503,17 @@ mod tests {
                 error.code()
             );
         }
+    }
+
+    #[test]
+    fn the_reserved_space_message_does_not_point_at_closing() {
+        let message = DaemonError::ReservedSpace {
+            ws_id: "ws_peco".into(),
+        }
+        .to_string();
+        assert!(
+            !message.contains("close it instead"),
+            "保留空间关不掉，文案不得建议用户去关闭：{message}"
+        );
     }
 }

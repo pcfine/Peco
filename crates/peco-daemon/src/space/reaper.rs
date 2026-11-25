@@ -2,6 +2,8 @@
 //!
 //! 判定只看 [`IdleFacts`]：它没有「观众 / 订阅者」这一类字段，因此「WebUI 是否还
 //! 开着这一页」在编译期就进不了任何关闭决策。这是需求边界，不是约定。
+//!
+//! 豁免是遍历期策略（`reap_once` 决定谁进得了判定），`evaluate` 只认活动量。
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -116,6 +118,8 @@ pub struct ReapReport {
     pub skipped_inflight: usize,
     /// 因静默时长没到点（或确认期里又动了）而跳过的空间数。
     pub skipped_activity: usize,
+    /// 因是保留空间、按身份就不进判定的空间数。
+    pub skipped_reserved: usize,
 }
 
 /// 惰性关闭的判定与执行。
@@ -237,6 +241,16 @@ impl SpaceReaper {
             // （daemon 刚重启时每一行都是空的），去关一个不存在的实例只会白写
             // `closed_at` 并污染审计。与 drain 的 close_open_spaces 同一判据。
             if !close::is_open(&self.hub, row) {
+                continue;
+            }
+            // 真正的守卫在 `close_workspace`：这里 skip 只为不把它计进 `scanned`，也不让它每拍刷 `warn!`。
+            if env.peco.is_peco_space(&row.id) {
+                report.skipped_reserved += 1;
+                debug!(
+                    ws_id = row.id.as_str(),
+                    reason = "reserved_space",
+                    "space skipped by the reaper"
+                );
                 continue;
             }
             report.scanned += 1;
