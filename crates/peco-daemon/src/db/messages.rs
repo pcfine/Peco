@@ -77,6 +77,18 @@ pub async fn list_by_conversation(
     .await
 }
 
+/// 删除对话关联的所有消息。
+pub async fn delete_by_conversation(
+    pool: &SqlitePool,
+    conversation_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM messages WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,16 +165,4 @@ mod tests {
         let beyond = list_by_conversation(&pool, "c1", 5, 3).await.unwrap();
         assert!(beyond.is_empty(), "越界页为空");
     }
-}
-
-/// 删除对话关联的所有消息。
-pub async fn delete_by_conversation(
-    pool: &SqlitePool,
-    conversation_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM messages WHERE conversation_id = ?")
-        .bind(conversation_id)
-        .execute(pool)
-        .await?;
-    Ok(())
 }

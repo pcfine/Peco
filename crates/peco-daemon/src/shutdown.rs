@@ -7,14 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use model_provider::{Content, InputItem};
-use peco_core::session::{AnnotatedMessage, MessageSource, SessionPersister};
-use sqlx::SqlitePool;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::db::{conversations, workspaces};
-use crate::session_store::SqliteSessionPersister;
+use crate::chat::interrupt::relabel_last_interrupted_turn;
+use crate::db::workspaces;
 use crate::space::close;
 use crate::state::AppState;
 
@@ -36,9 +33,6 @@ const LEDGER_INTERRUPT_REASON: &str = "service_shutdown";
 /// core 的取消路径只会写「cancelled by user」，而停机不是用户停的：说法由 daemon
 /// 收尾之后改写，core 不必知道停机这回事。
 const HISTORY_INTERRUPT_REASON: &str = "service shutdown";
-
-/// core 取消路径写进正文的那句旧措辞。
-const CANCELLED_LABEL: &str = "cancelled by user";
 
 /// 停机闩：`true` 表示「别再开新活了」。
 ///
@@ -159,9 +153,10 @@ async fn orphan_dispatches(state: &AppState) {
 ///
 /// 只能在 run 全部结束之后跑：快照由 looper 在收尾时落盘，早一步 load 到的是旧快照。
 async fn relabel_interrupted_turns(state: &AppState, conversation_ids: &[String]) {
-    let persister = SqliteSessionPersister::new(state.pool.clone());
     for conversation_id in conversation_ids {
-        match relabel_interrupted_turn(&state.pool, &persister, conversation_id).await {
+        match relabel_last_interrupted_turn(&state.pool, conversation_id, HISTORY_INTERRUPT_REASON)
+            .await
+        {
             Ok(true) => info!(
                 conversation_id = %conversation_id,
                 "interrupted turn relabelled as service shutdown"
@@ -174,67 +169,6 @@ async fn relabel_interrupted_turns(state: &AppState, conversation_ids: &[String]
             ),
         }
     }
-}
-
-/// 正文里的旧措辞一并改：只动纯文本，图文混排原样保留。
-fn retitle_interrupted_text(message: &mut AnnotatedMessage) {
-    let InputItem::Message {
-        role,
-        content: Content::Text(text),
-    } = &*message.message
-    else {
-        return;
-    };
-    if !text.contains(CANCELLED_LABEL) {
-        return;
-    }
-    message.message = Arc::new(InputItem::Message {
-        role: *role,
-        content: Content::Text(text.replace(CANCELLED_LABEL, HISTORY_INTERRUPT_REASON)),
-    });
-}
-
-/// 改写只动最后一轮的成因串，轮次结构与 `turn_index` 不变 —— 在途检查点是否陈旧
-/// 全靠后者判定。
-async fn relabel_interrupted_turn(
-    pool: &SqlitePool,
-    persister: &SqliteSessionPersister,
-    conversation_id: &str,
-) -> Result<bool, String> {
-    let Some((mut snapshot, meta)) = persister
-        .load(conversation_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(false);
-    };
-    let Some(turn) = snapshot.committed_turns.last_mut() else {
-        return Ok(false);
-    };
-
-    let mut changed = false;
-    for message in turn.iter_mut() {
-        if let MessageSource::InterruptedTurn { reason } = &mut message.source {
-            *reason = HISTORY_INTERRUPT_REASON.to_string();
-            retitle_interrupted_text(message);
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(false);
-    }
-
-    // `save` 整行覆盖描述与创建时间，故两者都得按原值带上：描述取会话标题，
-    // 创建时间取快照行里已有的值。
-    let description = conversations::find_by_id(pool, conversation_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_or(meta.description, |row| row.title);
-    persister
-        .save(&snapshot, conversation_id, &description, meta.created_at)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(true)
 }
 
 /// 关掉已打开的空间：实例析构会收尾文件监听与知识库句柄，比进程被信号打死干净。
@@ -281,9 +215,14 @@ async fn close_pool(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use model_provider::{Content, InputItem, Role};
-    use peco_core::session::{AnnotatedMessage, MessageId, SessionSnapshot};
+    use peco_core::session::{
+        AnnotatedMessage, MessageId, MessageSource, SessionPersister, SessionSnapshot,
+    };
+    use sqlx::SqlitePool;
 
     use super::*;
+    use crate::chat::interrupt::CANCELLED_LABEL;
+    use crate::session_store::SqliteSessionPersister;
 
     async fn test_pool() -> (SqlitePool, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -438,7 +377,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            relabel_interrupted_turn(&pool, &persister, "conv-1")
+            relabel_last_interrupted_turn(&pool, "conv-1", HISTORY_INTERRUPT_REASON)
                 .await
                 .unwrap(),
             "有可改写的成因串时必须报告改过"
@@ -483,7 +422,7 @@ mod tests {
         let persister = SqliteSessionPersister::new(pool.clone());
 
         assert!(
-            !relabel_interrupted_turn(&pool, &persister, "conv-absent")
+            !relabel_last_interrupted_turn(&pool, "conv-absent", HISTORY_INTERRUPT_REASON)
                 .await
                 .unwrap(),
             "没有快照的会话不必改写"
@@ -499,7 +438,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !relabel_interrupted_turn(&pool, &persister, "conv-empty")
+            !relabel_last_interrupted_turn(&pool, "conv-empty", HISTORY_INTERRUPT_REASON)
                 .await
                 .unwrap(),
             "没有轮次就没有可改写的成因串"

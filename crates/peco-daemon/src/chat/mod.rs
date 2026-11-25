@@ -10,6 +10,7 @@ pub(crate) mod conversation;
 pub(crate) mod feed;
 pub(crate) mod handler;
 pub(crate) mod images;
+pub(crate) mod interrupt;
 pub(crate) mod run;
 pub(crate) mod sse;
 

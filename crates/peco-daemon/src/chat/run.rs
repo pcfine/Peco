@@ -8,6 +8,10 @@
 //! 是 feed 内部的事（见 [`RunSink`]）。客户端断连因此不再是事件 —— 少了这条分支，
 //! 「关页面 = 杀掉这一轮、已产出的正文一个字都不落库」才不再成立。
 //!
+//! 一次收尾只有三个来源：looper 自己走到终态、用户 cancel、停机。观看者的来去不在
+//! 其中；唯一与注意力有关的是唤醒轮的轮级上限，且它只能把上限往后推（见
+//! [`headless_deadline`]）。
+//!
 //! 注册（这个会话谁在跑）在装配校验之后、looper spawn 之前完成，由 [`spawn_run`]
 //! 自己做：注册早于「空间是否打开 / agent 是否还在」的校验，一个注定 409 的请求
 //! 就会把该会话在途的 run 挤掉。有在途轮即 `Busy`（409）—— 顶替语义随 detach 一起
@@ -37,6 +41,7 @@ use crate::space::registry::SpaceRegistry;
 
 use super::active::{ChatActiveRuns, ChatControl, RunRegistration};
 use super::feed::{LiveFrames, TurnFeed};
+use super::interrupt::relabel_last_interrupted_turn;
 use super::sse::{
     ChatSseEvent, SubAgentInfo, UsageData, extract_sub_agent_result, map_looper_event,
     parse_sub_agent_infos, strip_suffix,
@@ -101,30 +106,47 @@ impl Drop for TurnEndGuard {
     }
 }
 
-/// 一轮「多久没有 looper 事件」的上限，**只在没有任何订阅者时**生效。
+/// 唤醒轮在**没有任何注意力**时的上限：留给工具与模型推进。
 ///
-/// detach 之后 SSE 轮也可能永远没人看，而守卫不 drop 会永久占住该会话的注册
-/// 条目、让唤醒队列永久让路（`wake::deliver` 的 `is_busy` 会一直为真）。
+/// 只作用于 [`RunAudience::Headless`]。这类轮没有人可救，卡死会永久占住该会话的
+/// 运行条目、让唤醒队列永久让路；用户手打的一轮不设上限 —— 它只由用户 cancel 与
+/// 停机收。上限的取值与 [`crate::wake::DELIVERING_TIMEOUT`] 无关：一个是等投递
+/// 认领，一个是等一条真的在跑的轮，两件事各有一份数。
+const HEADLESS_RUN_LIMIT: Duration = Duration::from_secs(90 * 60);
+
+/// 上限到点之后再给的一段：有人接手就续一次，给「刚被打开的长任务」留出余量。
+const HEADLESS_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// 取消之后等 looper 收尾（冻结 + 落盘）的上限，与 [`SHUTDOWN_SETTLE`] 同一个形状：
+/// 工具卡住时宁可少落一条快照，也不能让注册条目永久占着这个会话。
+const CAP_SETTLE: Duration = Duration::from_secs(4);
+
+/// 上限中止写进历史的中断成因。与停机那条同理：core 的取消路径只会写「用户取消」，
+/// 而这一轮不是用户停的。
+const CAP_CANCEL_REASON: &str = "wake turn run limit";
+
+/// 上限的到点时刻：`max(起点 + 90m + 30m, 最近一次注意力 + 30m)`。
 ///
-/// 判据有两半（见 [`idle_timeout_ends_the_turn`]）：**没有人在看这一轮**，且
-/// **事件空闲时长到点**（每收到一条事件就重置，故慢但在产出的长回答不算）。有人在
-/// 看就不掐断：一次长工具调用在 `ToolCallStart` 之后、第一个工具结果之前不发任何
-/// 事件，把这段沉默当成死轮等于掐断用户正在读的对话。上限取 10 分钟，比台账的
-/// [`crate::wake::DELIVERING_TIMEOUT`] 长一个数量级。
-pub(crate) const RUN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// 取向是单向的：注意力只能把它往后推。若改成「从最近一次注意力重新计时」，一个
+/// 反复被打开的轮会永远不到点 —— 而这条上限存在的唯一理由，就是兜住没人能救的轮。
+fn headless_deadline(start: Instant, last_attention: Option<Instant>) -> Instant {
+    let base = start + HEADLESS_RUN_LIMIT + HEADLESS_GRACE;
+    match last_attention {
+        Some(at) => base.max(at + HEADLESS_GRACE),
+        None => base,
+    }
+}
+
+/// 轮级上限只认 spawn 时定死的受众，不读订阅者数。
+fn cap_applies(audience: &RunAudience) -> bool {
+    matches!(audience, RunAudience::Headless)
+}
 
 /// 停机取消之后等 looper 收尾的上限（冻结 + 落盘）。
 ///
 /// 工具卡住时这一轮永远走不到 Idle：宁可少落一条快照，也不能让进程等在这里
 /// 被 SIGKILL。
 pub(crate) const SHUTDOWN_SETTLE: Duration = Duration::from_secs(4);
-
-/// 到点是否真要收尾（判据见 [`RUN_IDLE_TIMEOUT`]）。单独成函数是为了能单测 ——
-/// 循环体在 `spawn_run` 的 `tokio::spawn` 里，装配它要真实 DB、已打开的空间与带
-/// provider 的 Agent。
-fn idle_timeout_ends_the_turn(has_subscribers: bool) -> bool {
-    !has_subscribers
-}
 
 // 暂停无时限，也不留替代性的兜底超时。代价是明确的：暂停中的轮会一直占着
 // `ChatActiveRuns` 的条目 —— 该会话再发消息是 409，唤醒队列也一直让路 —— 直到
@@ -133,8 +155,9 @@ fn idle_timeout_ends_the_turn(has_subscribers: bool) -> bool {
 
 /// 这一轮有没有 HTTP 订阅者。
 ///
-/// **只**影响唤醒侧副作用：唤醒轮要发 `wake_turn_done`、不改会话标题。运行生命
-/// 周期（什么时候收尾、落不落库）与它无关。
+/// 决定两件事，且都在 spawn 时定死：唤醒侧的副作用（要发 `wake_turn_done`、不改
+/// 会话标题），以及这一轮有没有轮级上限（只有唤醒轮有）。收尾本身仍只由 looper
+/// 事件流、用户 cancel 与停机决定 —— 后续订阅者的来去不改变这里任何一项。
 pub(crate) enum RunAudience {
     Live,
     Headless,
@@ -215,6 +238,24 @@ fn turn_end_events(
     events
 }
 
+/// 空间没打开就打开它；已打开时是零成本的一次查表。
+///
+/// 打开是幂等的（Hub 串行化同一目录的打开/关闭并复用实例），故唤醒投递与定时任务
+/// 已经各自打开过之后再走一遍也不会多建一个实例。
+async fn ensure_space_open(deps: &RunDeps<'_>, ws_id: &str) -> Result<(), RunError> {
+    if deps
+        .spaces
+        .opened(ws_id)
+        .await
+        .map_err(RunError::Space)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    deps.spaces.open(ws_id).await.map_err(RunError::Space)?;
+    Ok(())
+}
+
 /// 跑一轮：把 `message` / `content` 交给会话的 looper，事件经 feed 出去，
 /// assistant 文本与工具产物照旧落库。
 ///
@@ -233,6 +274,15 @@ pub(crate) async fn spawn_run(
     audience: RunAudience,
 ) -> Result<LiveFrames, RunError> {
     let conv_id = conv.id.clone();
+
+    // ── 0. 空间没开着就先打开它（HTTP 发消息也算一次「要用这个空间」）────
+    // 位置在装配校验之前、注册之前：打开失败与今天走同一条错误路径，一行注册条目
+    // 都不会产生；反过来先注册，会让一次注定失败的请求把该会话挂上几百毫秒的 409，
+    // 并且在那段窗口里让空闲回收看见「有轮在跑」。
+    //
+    // 副作用是 `touch_opened` 刷新 `last_opened_at` —— 正是想要的：用户发一条消息
+    // 算一次工作事件，而切页面、开关 SSE 都不算。
+    ensure_space_open(&deps, ws_id).await?;
 
     // ── 1. 加载空间实例与 Agent（从 agent_name 字段，非 agent_id）───────
     // 经 `SpaceRegistry` 取实例：空间未打开时是 409，路径与四个资源模块一致。
@@ -311,6 +361,7 @@ pub(crate) async fn spawn_run(
         mut control_rx,
         guard,
         feed,
+        pulse,
     } = deps
         .chat_runs
         .try_register(&conv_id)
@@ -320,6 +371,8 @@ pub(crate) async fn spawn_run(
     if matches!(audience, RunAudience::Headless) {
         feed.mark_headless();
     }
+    // 上限的有无也由受众定死，且必须在这里取：`audience` 随后被 move 进 sink。
+    let capped = cap_applies(&audience);
     let sink = match audience {
         RunAudience::Live => RunSink::Live(Arc::clone(&feed)),
         RunAudience::Headless => RunSink::Headless(Arc::clone(&feed)),
@@ -440,24 +493,30 @@ pub(crate) async fn spawn_run(
             .unwrap_or_else(|| "unknown".to_string())
         };
 
-        // 空闲看门狗：见 [`RUN_IDLE_TIMEOUT`]，每条事件重置。
-        let idle_deadline = tokio::time::sleep(RUN_IDLE_TIMEOUT);
-        tokio::pin!(idle_deadline);
-        // 是否处在暂停态。暂停无时限：看门狗在暂停期间整个关掉（见下方空闲分支）。
+        // 轮级上限：起点是注册时刻，注意力只能把它往后推（见 [`headless_deadline`]）。
+        // `sleep_until` 而不是 `sleep`：重算时给的是绝对时刻，不必再算一次间隔。
+        let cap_deadline =
+            tokio::time::sleep_until(headless_deadline(pulse.started(), pulse.last_attention()));
+        tokio::pin!(cap_deadline);
+        // 已发过「超过上限」并投出取消：此后只等收尾，不再重复发帧。
+        let mut capping = false;
+        // 取消之后等收尾的上限；只在 `capping` 之后有意义，故初值不参与判定。
+        let settle_deadline = tokio::time::sleep(CAP_SETTLE);
+        tokio::pin!(settle_deadline);
+        // 是否处在暂停态。暂停无时限：上限在暂停期间整个关掉。
         let mut paused = false;
         let shutdown_deadline = tokio::time::sleep(SHUTDOWN_SETTLE);
         tokio::pin!(shutdown_deadline);
         let mut shutting_down = false;
 
         loop {
-            // 四路复用：looper 事件 / 空闲看门狗 / 停机兜底 / 控制命令；暂停中空闲
-            // 那一路关掉（暂停因此没有时限）。
+            // 多路复用：looper 事件 / 轮级上限（注意力与到点）/ 上限取消后的收尾 /
+            // 停机兜底 / 控制命令。上限那三路只在有上限的轮上生效，暂停期间关掉
+            // （暂停因此没有时限）。
             //
             // 没有「客户端断连」这一路 —— 连接只是出口之一，它的消失不是事件。
             tokio::select! {
                 event = handle.recv_event() => {
-                    // 每收到一条事件就重置空闲计时：判据是「多久没有产出」。
-                    idle_deadline.as_mut().reset(Instant::now() + RUN_IDLE_TIMEOUT);
                     match event {
                     Some(LooperEvent::TextDelta { delta }) => {
                         saw_text_delta = true;
@@ -623,7 +682,11 @@ pub(crate) async fn spawn_run(
                         saw_text_delta = false;
 
                         if let Some(sse_ev) = map_looper_event(event, &conv_id_for_bg) {
-                            sink.send(sse_ev);
+                            // 上限已经用一条说明帧解释过原因；取消收尾再补一条
+                            // 普通的「已取消」只会让用户看到两个互相矛盾的说法。
+                            if !(capping && matches!(sse_ev, ChatSseEvent::Error { .. })) {
+                                sink.send(sse_ev);
+                            }
                         }
                     }
 
@@ -701,9 +764,14 @@ pub(crate) async fn spawn_run(
                         if to.is_paused() {
                             paused = true;
                         } else if paused {
-                            // 恢复：空闲计时在暂停期间已经过期，重新起算。
+                            // 恢复：上限在暂停期间到过点，此刻的 sleep 已经就绪 —— 不重算
+                            // 就会在恢复的同一瞬间把这一轮收掉。Resume 已经 touch 过，
+                            // 宽限因此从那次注意力起算。
                             paused = false;
-                            idle_deadline.as_mut().reset(Instant::now() + RUN_IDLE_TIMEOUT);
+                            cap_deadline.as_mut().reset(headless_deadline(
+                                pulse.started(),
+                                pulse.last_attention(),
+                            ));
                         }
                         if let Some(sse_ev) = map_looper_event(event, &conv_id_for_bg) {
                             sink.send(sse_ev);
@@ -732,24 +800,49 @@ pub(crate) async fn spawn_run(
                     }
                 }
 
-                // 空闲到点：见 [`RUN_IDLE_TIMEOUT`]。
-                _ = &mut idle_deadline, if !paused => {
-                    if !idle_timeout_ends_the_turn(sink.feed().has_subscribers()) {
-                        // 不发帧、不改状态：又一个空闲窗口过去不是用户可见的事件。
-                        idle_deadline.as_mut().reset(Instant::now() + RUN_IDLE_TIMEOUT);
-                        continue;
-                    }
+                // 有人接手了这一轮：上限往后推，事件流本身不受影响。
+                _ = pulse.touched(), if capped && !paused && !capping => {
+                    cap_deadline.as_mut().reset(headless_deadline(
+                        pulse.started(),
+                        pulse.last_attention(),
+                    ));
+                    continue;
+                }
+
+                // 上限到点：走正常取消，不是 abort —— 冻结与落盘都在 looper 侧，
+                // 这一轮的正文因此照旧进历史。`!capping` 必须留着：到点之后这个
+                // sleep 已经就绪，再被选中就是热循环里反复发同一帧。
+                _ = &mut cap_deadline, if capped && !paused && !capping => {
                     tracing::warn!(
                         conversation_id = %conv_id_for_bg,
-                        timeout_secs = RUN_IDLE_TIMEOUT.as_secs(),
-                        "run produced no event within the idle timeout; ending the turn"
+                        limit_secs = (HEADLESS_RUN_LIMIT + HEADLESS_GRACE).as_secs(),
+                        "headless run reached the run limit; cancelling the turn"
                     );
-                    abnormal_exit = Some(ChatSseEvent::Error {
-                        message: "这一轮长时间没有任何产出，服务端已收尾（已产出的正文照旧落库）"
-                            .to_string(),
-                        cancelled: false,
+                    sink.feed().mark_cancelling();
+                    sink.send(ChatSseEvent::Error {
+                        message: "唤醒轮超过 2 小时上限，服务端已中止".to_string(),
+                        cancelled: true,
                         conversation_id: conv_id_for_bg.clone(),
                     });
+                    if let Err(e) = handle.cancel().await {
+                        tracing::warn!(
+                            conversation_id = %conv_id_for_bg,
+                            error = %e,
+                            "Failed to deliver the run cap cancel"
+                        );
+                    }
+                    capping = true;
+                    settle_deadline.as_mut().reset(Instant::now() + CAP_SETTLE);
+                }
+
+                // 取消之后 looper 仍要走完收尾（冻结 + 落盘）：超过这一段就放弃这一轮，
+                // 注册条目不能为了等一条快照永久占住这个会话。
+                _ = &mut settle_deadline, if capping => {
+                    tracing::warn!(
+                        conversation_id = %conv_id_for_bg,
+                        settle_secs = CAP_SETTLE.as_secs(),
+                        "looper did not settle after the run cap cancel; ending the turn"
+                    );
                     break;
                 }
 
@@ -764,7 +857,6 @@ pub(crate) async fn spawn_run(
 
                 // 暂停 / 恢复 / 取消：来自 `POST .../pause|resume|cancel`。
                 cmd = control_rx.recv() => {
-                    idle_deadline.as_mut().reset(Instant::now() + RUN_IDLE_TIMEOUT);
                     match cmd {
                         // 无客户端的运行没有人能发 Resume：真去 pause 会把 looper 与守卫
                         // 一起钉在暂停态，该会话的唤醒队列从此永久让路。
@@ -790,6 +882,8 @@ pub(crate) async fn spawn_run(
                             );
                         }
                         Some(ChatControl::Resume) => {
+                            // 暂停期间上限关掉了；恢复本身是一次注意力，宽限从这一刻续。
+                            pulse.touch();
                             if let Err(e) = handle.resume().await {
                                 tracing::warn!(
                                     conversation_id = %conv_id_for_bg,
@@ -920,6 +1014,20 @@ pub(crate) async fn spawn_run(
         }
 
         drop(handle);
+
+        // 放在 `drop(handle)` 之后：成因改的是 looper 收尾时落盘的那份快照，早一步
+        // 读到的还是没有中断标记的旧快照。改写失败只留痕 —— 历史里那句
+        // `cancelled by user` 会让用户以为是自己停的，但这一轮该落的正文已经在库里。
+        if capping
+            && let Err(e) =
+                relabel_last_interrupted_turn(&db_for_bg, &conv_id_for_bg, CAP_CANCEL_REASON).await
+        {
+            tracing::warn!(
+                conversation_id = %conv_id_for_bg,
+                error = %e,
+                "cannot rewrite the interrupted turn reason of a capped run"
+            );
+        }
     });
 
     Ok(frames)
@@ -1047,43 +1155,60 @@ mod tests {
         );
     }
 
-    /// 空闲到点只在没人看着这一轮时收尾。
+    /// 上限的到点时刻：注意力只能把它往后推（四格逐行）。
     ///
-    /// 变异方法：把返回值取反 → 两条断言互相颠倒，用例变红。
+    /// 变异方法：把 `base.max(at + HEADLESS_GRACE)` 改成 `min`（或去掉 `base` 项）→
+    /// 第 2、4 行同时变红：一次早于 base 的注意力会把上限提前，晚于 base 的注意力
+    /// 反而被 base 截断。
     #[test]
-    fn the_idle_watchdog_ends_only_unwatched_turns() {
+    fn the_headless_cap_moves_later_only_with_attention() {
+        let t0 = Instant::now();
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let at = |n: u64| Some(t0 + minutes(n));
+
+        // 无注意力：无人可救的轮兜底。
+        assert_eq!(headless_deadline(t0, None), t0 + minutes(120));
+        // 10 分钟：早于 base，不缩短。
+        assert_eq!(headless_deadline(t0, at(10)), t0 + minutes(120));
+        // 95 分钟：宽限期从注意力起算。
+        assert_eq!(headless_deadline(t0, at(95)), t0 + minutes(125));
+        // 130 分钟：每次都续 30 分钟。
+        assert_eq!(headless_deadline(t0, at(130)), t0 + minutes(160));
+    }
+
+    /// `Live` 轮没有轮级上限：它只由用户 cancel 与停机收。
+    ///
+    /// 变异方法：`cap_applies` 改成恒 `true` → 用户手打的一轮也会在 2 小时后被掐断，
+    /// 第一条断言变红。
+    #[test]
+    fn the_cap_only_applies_to_headless_runs() {
+        assert!(!cap_applies(&RunAudience::Live), "用户在看的一轮不设上限");
         assert!(
-            idle_timeout_ends_the_turn(false),
-            "没有订阅者：到点必须收尾，否则条目永久占住该会话的唤醒队列"
-        );
-        assert!(
-            !idle_timeout_ends_the_turn(true),
-            "有订阅者：到点只重置计时，掐断用户正在看的对话是回归"
+            cap_applies(&RunAudience::Headless),
+            "无人可救的唤醒轮必须有上限"
         );
     }
 
-    /// 裁决的入参就取自 feed：接起来跑一遍，防「有没有订阅者」被读成相反的极性。
+    /// 注意力只延长、永不缩短：任意一串注意力时刻给出单调不减的到点序列。
+    ///
+    /// 变异方法：同 [`the_headless_cap_moves_later_only_with_attention`]。
     #[test]
-    fn a_watched_turn_is_not_ended_by_an_idle_deadline() {
-        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
-        let frames = feed.start();
-        assert!(!idle_timeout_ends_the_turn(feed.has_subscribers()));
+    fn extra_attention_never_pulls_the_deadline_earlier() {
+        let t0 = Instant::now();
+        let attentions: [Option<u64>; 5] = [None, Some(10), Some(30), Some(95), Some(130)];
+        let deadlines: Vec<Instant> = attentions
+            .into_iter()
+            .map(|at| {
+                headless_deadline(t0, at.map(|minutes| t0 + Duration::from_secs(minutes * 60)))
+            })
+            .collect();
 
-        drop(frames);
-        assert!(idle_timeout_ends_the_turn(feed.has_subscribers()));
-    }
-
-    /// 空闲看门狗必须明显长于台账的认领超时：反过来的话，一条还在正常跑的长回答会
-    /// 先被回收成「认领方已死」，同一行被重投第二遍。
-    #[test]
-    fn the_idle_watchdog_outlives_the_claim_timeout() {
+        for pair in deadlines.windows(2) {
+            assert!(pair[0] <= pair[1], "注意力只能把上限往后推，实际 {pair:?}");
+        }
         assert!(
-            RUN_IDLE_TIMEOUT > crate::wake::DELIVERING_TIMEOUT,
-            "空闲上限 {RUN_IDLE_TIMEOUT:?} 不得短于认领超时"
-        );
-        assert!(
-            RUN_IDLE_TIMEOUT >= Duration::from_secs(300),
-            "上限太短会把正常的长回答掐断"
+            deadlines[0] < *deadlines.last().expect("至少一项"),
+            "晚来的注意力必须真的推后上限，否则这条用例什么都没测到"
         );
     }
 

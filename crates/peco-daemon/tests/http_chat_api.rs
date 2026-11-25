@@ -13,8 +13,9 @@ use std::time::Duration;
 use peco_core::artifacts::ArtifactDecl;
 use peco_daemon::chat::ChatActiveRuns;
 use peco_daemon::state::AppState;
-use serde_json::json;
-use support::{call_in_space, new_env};
+use serde_json::{Value, json};
+use support::upstream::{self, FakeUpstream, Reply};
+use support::{call_in_space, fixture, install_team, new_env};
 
 use axum::http::Method;
 
@@ -202,13 +203,16 @@ async fn chat_and_artifact_routes_require_a_space_selector() {
 
 /// 注册是顶替语义，但一个注定失败的请求不该把该会话在途的 run 挤掉。
 ///
+/// 夹具里没有 agent、也没有 provider：请求在装配校验处失败（先自动打开空间，再加载
+/// agent）。失败点落在哪一档不重要，判据是注册必须还没发生。
+///
 /// 变异方法：把注册挪回 `spawn_run` 之前（即 handler 里先 `register` 再校验）⇒
 /// 占位 run 的条目被顶替后随失败的那次请求一起 drop，`pause` 变 false、通道收不到
 /// 任何命令，两条断言同时变红。
 #[tokio::test]
 async fn a_failed_stream_request_does_not_supersede_the_running_turn() {
     let env = new_env(&["peco"]).await;
-    // 只索引、不打开：`spaces.workspace()` 在装配期就失败，这次请求注定 409。
+    // 只索引、不打开：打开是发消息的常规前置，agent 装不上才是这里的失败点。
     let dir = env.work_dir("closed_peco");
     let ws_id = env.resolve(&dir, "peco").await.unwrap();
     let created = env
@@ -234,8 +238,8 @@ async fn a_failed_stream_request_does_not_supersede_the_running_turn() {
     )
     .await;
 
-    assert_eq!(reply.status, 409, "body={}", reply.body);
-    assert_eq!(reply.code(), "space_not_open", "body={}", reply.body);
+    assert_eq!(reply.status, 500, "body={}", reply.body);
+    assert_eq!(reply.code(), "provider_unconfigured", "body={}", reply.body);
     assert!(chat_runs.pause(&conv_id), "占位 run 的条目被顶替掉了");
     assert!(
         control_rx.try_recv().is_ok(),
@@ -243,9 +247,13 @@ async fn a_failed_stream_request_does_not_supersede_the_running_turn() {
     );
 }
 
-/// 空间已索引但未打开 ⇒ 409 `space_not_open`：需要实例的端点必须先让空间打开。
+/// 空间已索引但未打开 ⇒ 需要实例的端点 409 `space_not_open`。
 ///
-/// 变异方法：把 `SpaceRegistry::handle` 改成 `ensure_open`（顺手打开）→ 变 200。
+/// 发消息不在此列：它会先把空间打开（这条断言在下方，成功的形态见
+/// `sending_a_message_reopens_a_closed_space`）。
+///
+/// 变异方法：把 `SpaceRegistry::handle` 改成 `ensure_open`（顺手打开）→ 产物端点
+/// 也变 200，第一条断言变红。
 #[tokio::test]
 async fn chat_routes_need_an_open_space() {
     let env = new_env(&["research"]).await;
@@ -276,14 +284,84 @@ async fn chat_routes_need_an_open_space() {
         artifacts.body
     );
 
+    // 发消息是唯一会自己打开空间的入口：这一轮随后会因「没有 agent」失败，
+    // 但空间必须已经被打开。
     let stream = env
         .get_in(
             &ws_id,
             &format!("/api/chat/@master/conversations/{conv_id}/stream?message=hi"),
         )
         .await;
-    assert_eq!(stream.status, 409, "body={}", stream.body);
-    assert_eq!(stream.code(), "space_not_open", "body={}", stream.body);
+    assert_ne!(
+        stream.code(),
+        "space_not_open",
+        "发消息必须先自动打开空间，body={}",
+        stream.body
+    );
+    assert!(env.is_open(&ws_id).await, "发消息之后空间必须开着");
+}
+
+/// 空间已关闭时发消息：自动打开它、照常跑完，并把 `closed_at` 清回 NULL。
+///
+/// 这是「HTTP 手打的一轮也算要用这个空间」的行为锁：空闲回收到点关掉的空间，用户
+/// 再发一句话就该被打开，而不是收一个 409。副作用是 `last_opened_at` 被刷新 ——
+/// 正是想要的：用户动作算一次工作事件，切页面不算。
+///
+/// 变异方法：删掉 `spawn_run` 的 `ensure_space_open` 前置 → 409 `space_not_open`，
+/// 三条断言同时变红。
+#[tokio::test]
+async fn sending_a_message_reopens_a_closed_space() {
+    let upstream = FakeUpstream::start(|request: Value| async move {
+        if upstream::model_of(&request) != "master" {
+            return Reply::Text(String::new());
+        }
+        Reply::Text("答完了".to_string())
+    })
+    .await;
+    let env = new_env(&["research"]).await;
+    install_team(
+        &env,
+        "research",
+        &upstream,
+        &[fixture("@master", "master", &[])],
+    );
+    let ws_id = env.open_space("alpha", "research").await;
+
+    let created = env
+        .post_in(&ws_id, &conversations_uri("@master"), json!({}))
+        .await;
+    assert_eq!(created.status, 201, "body={}", created.body);
+    let conv_id = created.body["id"].as_str().expect("必须带 id").to_string();
+
+    let closed = env
+        .post(&format!("/api/spaces/{ws_id}/close"), json!({}))
+        .await;
+    assert_eq!(closed.status, 200, "body={}", closed.body);
+    assert!(!env.is_open(&ws_id).await, "前置：空间必须真的关了");
+    let closed_at: Option<String> =
+        sqlx::query_scalar("SELECT closed_at FROM workspaces WHERE id = ?")
+            .bind(&ws_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(closed_at.is_some(), "前置：closed_at 必须已落库");
+
+    let reply = env
+        .get_in(
+            &ws_id,
+            &format!("/api/chat/@master/conversations/{conv_id}/stream?message=hi"),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "body={}", reply.body);
+    assert!(env.is_open(&ws_id).await, "发消息必须把空间打开");
+
+    let reopened_at: Option<String> =
+        sqlx::query_scalar("SELECT closed_at FROM workspaces WHERE id = ?")
+            .bind(&ws_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(reopened_at.is_none(), "打开必须把 closed_at 清回 NULL");
 }
 
 /// 产物的 `rel_path` 相对各自空间的 work 根：同团队两个空间不共享落盘根。

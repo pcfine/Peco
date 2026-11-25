@@ -228,17 +228,6 @@ impl TurnFeed {
         })
     }
 
-    /// 此刻还有没有订阅者在看这一轮。
-    ///
-    /// 数的是**握在手里的出口**而不是「曾经来过」：`start()` / `attach()` 各持一个
-    /// `Receiver`，随 SSE 响应结束 drop，全部 drop 之后才为 false。
-    ///
-    /// 空闲看门狗据此区分「有人看着的慢轮」与「没人看着的死轮」—— 前者掐断等于掐断
-    /// 用户正在读的一段对话，后者不掐会永久占住该会话的运行条目。
-    pub(crate) fn has_subscribers(&self) -> bool {
-        self.tx.receiver_count() > 0
-    }
-
     /// 当前快照 —— 落后补发用（`Lagged` 之后不重放旧帧）。
     pub(crate) fn snapshot(&self) -> TurnSnapshot {
         self.lock().snapshot.clone()
@@ -736,28 +725,6 @@ mod tests {
             snapshot["phase"], "running",
             "取消/失败之后阶段交回 running"
         );
-    }
-
-    /// 「有没有订阅者」跟着出口的实际握持走：订阅端一 drop 就立刻回到「没人看」，
-    /// 否则看门狗会把一条已经 detach 的轮当成有人看着而永不收尾。
-    ///
-    /// 变异方法：把判据改成「曾经订阅过」（如置位标志位永不回落）→ 最后一条断言变红。
-    #[test]
-    fn subscriber_presence_tracks_the_held_outlets() {
-        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
-        assert!(!feed.has_subscribers(), "刚建好的 feed 还没有任何出口");
-
-        let started = feed.start();
-        assert!(feed.has_subscribers(), "起始订阅端握着时有人在看");
-
-        let attached = feed.attach().expect("未 finished 的 feed 必可订阅");
-        assert!(feed.has_subscribers());
-
-        drop(started);
-        assert!(feed.has_subscribers(), "还剩一个出口：不能提前判成没人看");
-
-        drop(attached);
-        assert!(!feed.has_subscribers(), "出口全部 drop 之后才回到没人看");
     }
 
     /// 终态之后不再接受订阅（HTTP 回 204 的判据）；快照本身仍可读（补发用）。

@@ -19,8 +19,10 @@ use std::time::Duration;
 
 use axum::http::Method;
 use futures::StreamExt;
+use peco_core::session::{MessageSource, SessionPersister};
 use peco_daemon::chat::ChatActiveRuns;
 use peco_daemon::db::messages::MessageRow;
+use peco_daemon::session_store::SqliteSessionPersister;
 use peco_daemon::state::AppState;
 use serde_json::{Value, json};
 use support::upstream::{self, FakeUpstream, Reply};
@@ -342,6 +344,61 @@ async fn a_disconnected_stream_does_not_cancel_the_turn() {
         "user 行在前，实际 {}",
         harness.describe(&conv_id).await
     );
+}
+
+// ============================================================================
+// 无观众的一轮：照常跑完，历史里没有中断措辞
+// ============================================================================
+
+/// 从头到尾没有任何订阅者的一轮也必须跑完并落库，且历史快照里**没有**中断标记。
+///
+/// 「没人看」不是收尾理由：这条是把需求 3+4 的行为变成回归锁 —— 既不能因为没人看
+/// 而提前结束，也不能在历史里写下任何「被中断」的说法。
+///
+/// 变异方法：把「无人订阅到点就收尾」那条判据加回来 → 这一轮在等 assistant 行处
+/// 超时，或快照里出现 `InterruptedTurn` 成因。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_with_no_subscriber_at_all_finishes_and_leaves_no_interruption() {
+    let upstream = FakeUpstream::start(|request: Value| async move {
+        if upstream::model_of(&request) != "master" {
+            return Reply::Text(String::new());
+        }
+        Reply::Text("整段回答".to_string())
+    })
+    .await;
+    let harness = Harness::new(&upstream, &[]).await;
+    let conv_id = harness.create_conversation().await;
+
+    // 起流但不读任何一帧：订阅端随响应体一起丢弃，这一轮自始至终没有观众。
+    let response = stream_in_space(
+        &harness.router,
+        Method::GET,
+        &harness.stream_uri(&conv_id, "hi"),
+        Some(&harness.ws_id),
+    )
+    .await;
+    assert_eq!(response.status(), 200, "SSE 握手必须是 200");
+    drop(response);
+
+    let row = harness.wait_for_assistant(&conv_id).await;
+    assert_eq!(row.content, "整段回答", "没有人看不得截断正文");
+    harness.wait_until_idle(&conv_id).await;
+
+    let persister = SqliteSessionPersister::new(harness.env.pool.clone());
+    let loaded = persister.load(&conv_id).await.expect("读快照不得失败");
+    let (snapshot, _meta) = loaded.expect("跑完的一轮必须有一份落盘快照");
+    assert_eq!(
+        snapshot.committed_turns.len(),
+        1,
+        "没有观众的一轮同样是正常一轮"
+    );
+    for message in &snapshot.committed_turns[0] {
+        assert!(
+            !matches!(message.source, MessageSource::InterruptedTurn { .. }),
+            "没人看不是中断理由，实际来源 = {:?}",
+            message.source
+        );
+    }
 }
 
 // ============================================================================

@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use model_provider::Content;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 
 use super::feed::{LiveFrames, TurnFeed};
 
@@ -50,6 +51,60 @@ struct Entry {
     tx: mpsc::Sender<ChatControl>,
     /// 这一轮的帧扇出。与条目同寿命：条目在就说明这一轮在跑（或刚刚跑完、行已落库）。
     feed: Arc<TurnFeed>,
+    /// 这一轮「有人接手」的时刻。与条目同寿命：并到同一轮上的订阅者都要能 touch 到它。
+    pulse: Arc<RunPulse>,
+}
+
+/// 一轮的注意力信号：谁在什么时候看过这一轮。
+///
+/// 唤醒轮没人可救，需要一个绝对上限；而「真的有人打开过」是唯一能把上限往后推的
+/// 事实。信号来自 [`ChatActiveRuns::attach`]（打开 / 刷新 / 重连），它是 spawn 之后
+/// 唯一还能影响这一轮的入口，且只延长、永不缩短。
+pub(crate) struct RunPulse {
+    /// 这一轮的起点（注册时刻）：无注意力时的上限从这里算。
+    started: Instant,
+    /// 最近一次有人接手这一轮的时刻。锁内只有内存操作，故用 `std::sync::Mutex`。
+    last_attention: Mutex<Option<Instant>>,
+    /// 唤醒 run 任务重算上限；不承载任何数值 —— 数值只在 `last_attention` 里。
+    notify: Notify,
+}
+
+impl RunPulse {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_attention: Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+
+    /// 这一轮的起点。
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// 记下一次注意力。`notify_one` 而不是 `notify_waiters`：run 任务可能正卡在
+    /// looper 事件上，等到下一次进 `select!` 才来等信号；`notify_waiters` 不存许可，
+    /// 那次注意力会被吞掉。
+    pub(crate) fn touch(&self) {
+        *self
+            .last_attention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn last_attention(&self) -> Option<Instant> {
+        *self
+            .last_attention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 等到下一次注意力。已在等待之前发生的 touch 也能被收到（许可被存下来）。
+    pub(crate) async fn touched(&self) {
+        self.notify.notified().await;
+    }
 }
 
 type Registry = Arc<Mutex<HashMap<String, Entry>>>;
@@ -63,6 +118,8 @@ pub(crate) struct RunRegistration {
     pub(crate) guard: ChatRunGuard,
     /// 这一轮的出口；由注册表创建，故条目与运行侧拿到的是同一个 `Arc`。
     pub(crate) feed: Arc<TurnFeed>,
+    /// 这一轮的注意力信号；同上，注册表与运行侧共用一个 `Arc`。
+    pub(crate) pulse: Arc<RunPulse>,
 }
 
 /// 会话级控制注册表（每会话至多一个在途 run）。
@@ -137,12 +194,14 @@ impl ChatActiveRuns {
         let (tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let feed = Arc::new(TurnFeed::new(conversation_id.to_string()));
+        let pulse = Arc::new(RunPulse::new());
         map.insert(
             conversation_id.to_string(),
             Entry {
                 token,
                 tx,
                 feed: Arc::clone(&feed),
+                pulse: Arc::clone(&pulse),
             },
         );
         RunRegistration {
@@ -153,6 +212,7 @@ impl ChatActiveRuns {
                 token,
             },
             feed,
+            pulse,
         }
     }
 
@@ -202,11 +262,16 @@ impl ChatActiveRuns {
     /// 先克隆 `Arc` 再放注册表锁：`attach` 的原子性由 feed 内部那把锁保证，
     /// 没必要持着外层的锁去拿里层的。
     pub(crate) fn attach(&self, conversation_id: &str) -> Option<LiveFrames> {
-        let feed = {
+        let (feed, pulse) = {
             let map = self.inner.lock().unwrap();
-            Arc::clone(&map.get(conversation_id)?.feed)
+            let entry = map.get(conversation_id)?;
+            (Arc::clone(&entry.feed), Arc::clone(&entry.pulse))
         };
-        feed.attach()
+        let frames = feed.attach()?;
+        // 只有真的接上了一个在跑的轮才算一次注意力：`attach` 返回 `None` 说明这一轮
+        // 已经收尾，那不是「有人看着」，把上限往后推只会拖住一个早该结束的轮。
+        pulse.touch();
+        Some(frames)
     }
 
     fn send(&self, conversation_id: &str, cmd: ChatControl) -> bool {
@@ -240,6 +305,8 @@ impl Drop for ChatRunGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -388,6 +455,42 @@ mod tests {
 
         assert!(registry.pause("c1"), "控制落到新条目");
         assert_eq!(new_rx.recv().await, Some(ChatControl::Pause));
+    }
+
+    /// 注意力只由成功的 `attach` 记下：接上在途轮是一次注意力，轮已收尾时的
+    /// `attach`（返回 `None`）不是。
+    #[tokio::test]
+    async fn only_a_successful_attach_counts_as_attention() {
+        let registry = ChatActiveRuns::new();
+        let reg = registry.try_register("c1").expect("空闲会话可注册");
+        assert_eq!(reg.pulse.last_attention(), None, "刚注册时还没有人接手");
+
+        let frames = registry.attach("c1").expect("在途轮可订阅");
+        let after_attach = reg.pulse.last_attention().expect("接上在途轮必须记下时刻");
+        drop(frames);
+
+        Arc::clone(&reg.feed).finish();
+        let before = reg.pulse.last_attention();
+        assert!(registry.attach("c1").is_none(), "已收尾的轮不再接受订阅");
+        assert_eq!(
+            reg.pulse.last_attention(),
+            before,
+            "接不上就没有人看着，不得再续上限"
+        );
+        assert!(after_attach <= Instant::now());
+    }
+
+    /// 等待之前发生的 touch 不能被吞掉：run 任务可能正卡在 looper 事件上，
+    /// 等它回到 `select!` 时那次注意力仍然要生效。
+    #[tokio::test]
+    async fn a_touch_before_waiting_is_not_lost() {
+        let registry = ChatActiveRuns::new();
+        let reg = registry.try_register("c1").expect("空闲会话可注册");
+
+        reg.pulse.touch();
+        tokio::time::timeout(Duration::from_millis(200), reg.pulse.touched())
+            .await
+            .expect("先前的 touch 必须能被等到");
     }
 
     #[tokio::test]

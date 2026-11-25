@@ -250,10 +250,13 @@ pub(crate) async fn fail_to_start(
 
 /// 盯住一轮：等终态帧，或到点取消。
 ///
-/// **持有帧接收端**是这里唯一的设计取舍：它让 `TurnFeed::has_subscribers` 恒为真，
-/// `chat::run` 的空闲看门狗（只在没人看时生效）对这一轮永不触发。要的就是这个
-/// 行为（定时任务的一轮不该因为「没人看」被掐断），代价是必须自带 [`MAX_RUN`] ——
-/// 没有它，一个卡死的请求会让该会话的运行条目永久占住，之后每次触发都只能记「忙」。
+/// **持有帧接收端**是为了拿到终态帧：[`Watcher::watch`] 靠 `rx.recv()` 等
+/// `turn_complete` / `error`，落后时靠 `feed` 的快照判这一轮是否已经收尾。
+///
+/// [`MAX_RUN`] 是这个模块自带的上限，与观看者无关：定时任务的一轮跑在
+/// `RunAudience::Headless` 上，`chat::run` 的轮级上限同样适用（两者量级相同），
+/// 但「到点把这一行记成 `timeout`」只有这里能做。一个卡死的请求会让该会话的运行
+/// 条目永久占住，之后每次触发都只能记「忙」。
 struct Watcher {
     pool: SqlitePool,
     chat_runs: Arc<ChatActiveRuns>,
