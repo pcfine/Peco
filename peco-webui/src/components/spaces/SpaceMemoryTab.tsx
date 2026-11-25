@@ -9,7 +9,6 @@ import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useOpenSpace } from "@/components/spaces/useSpaceLifecycle";
 import {
   useSpace,
   useSpaceMemoryDocument,
@@ -18,7 +17,6 @@ import {
 import { ApiError, errorText } from "@/lib/api";
 import { formatCreatedAt } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { Space } from "@/types/daemon";
 
 /** 输入即查：连打时逐字打后端只会把列表刷成噪声，停顿 300ms 才把词交出去。 */
 const SEARCH_DEBOUNCE_MS = 300;
@@ -92,7 +90,7 @@ export function SpaceMemoryTab({
   const [openId, setOpenId] = useState<string | null>(null);
 
   // 没打开的空间没有实例，清单请求只会换来 409：先问状态再决定要不要读，
-  // 顺带让「打开空间」成功后清单自己就能接上（空间查询被失效 → 状态变 open）。
+  // 顺带让自动打开完成后清单自己就能接上（空间查询被失效 → 状态变 open）。
   const space = useSpace(wsId);
   const spaceOpen = space.data?.status === "open";
 
@@ -186,7 +184,7 @@ export function SpaceMemoryTab({
           </div>
         )}
 
-        {space.data && !spaceOpen && <SpaceClosedNotice space={space.data} />}
+        {space.data && !spaceOpen && <SpaceClosedNotice />}
 
         {spaceOpen && list.isPending && <ListSkeleton />}
 
@@ -199,9 +197,7 @@ export function SpaceMemoryTab({
           </div>
         )}
 
-        {spaceClosedByServer && space.data && (
-          <SpaceClosedNotice space={space.data} />
-        )}
+        {spaceClosedByServer && <SpaceClosedNotice />}
 
         {readable && list.data && items.length === 0 && (
           <div className="p-3">
@@ -323,27 +319,11 @@ function MemoryDocumentBody({ wsId, docId }: { wsId: string; docId: string }) {
   );
 }
 
-/** 未打开的空间没有记忆可读，所以要就地给一条打开的路，而不是让人去别处找。 */
-function SpaceClosedNotice({ space }: { space: Space }) {
+/** 空间没实例时读不到记忆。打开属于页面：这块面板同时挂在团队配置页与空间页。 */
+function SpaceClosedNotice() {
   return (
     <div className="p-3">
-      <EmptyState
-        title="空间还没打开，记忆只在空间运行时才读得到"
-        action={<OpenSpaceButton space={space} />}
-      />
+      <EmptyState title="空间还没打开，记忆只在空间运行时才读得到" />
     </div>
-  );
-}
-
-function OpenSpaceButton({ space }: { space: Space }) {
-  const { open, opening } = useOpenSpace(
-    space.ws_id,
-    space.work_dir,
-    space.team_id,
-  );
-  return (
-    <Button size="sm" className="h-7" disabled={opening} onClick={open}>
-      打开空间
-    </Button>
   );
 }

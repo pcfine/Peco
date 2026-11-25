@@ -26,7 +26,7 @@ export function useSpaceConversation(
   return useQuery({
     queryKey: spaceConversationKey(wsId),
     queryFn: () => ensureSpaceConversation(wsId),
-    // 空间还没打开时不该打这一枪：POST 只会 409，入口在「打开」那一边。
+    // 空间还没打开时不该为它建会话：会话要跟实例一起就绪。
     enabled,
     // 会话 id 一旦定下来就不再变：重取只会白打一次 POST。
     staleTime: Infinity,

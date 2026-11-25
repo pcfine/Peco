@@ -18,7 +18,7 @@ import type {
 } from "@/types/daemon";
 
 // 记忆面板的两条数据路：按空间过滤的清单与单篇全文。
-// 清单的 409 与真正的失败必须分开 —— 前者要给「打开空间」，后者只给重试。
+// 清单的 409 与真正的失败必须分开 —— 前者给中性说明，后者给重试。
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn<
@@ -224,28 +224,25 @@ describe("空间记忆面板", () => {
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
-  it("空间未打开：不发清单请求，摆打开入口而不是空记忆", async () => {
+  it("空间未打开：不发清单请求，摆中性说明而不是空记忆", async () => {
     mocks.getSpace.mockResolvedValue(space({ status: "closed" }));
     renderTab();
 
-    expect(
-      await screen.findByRole("button", { name: "打开空间" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/空间还没打开/)).toBeInTheDocument();
+    expect(await screen.findByText(/空间还没打开/)).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
     expect(screen.queryByText("本空间还没有记忆")).toBeNull();
     // 没实例就没有记忆可读：一个必然 409 的请求不该发出去。
     expect(mocks.list).not.toHaveBeenCalled();
   });
 
-  it("状态说开着但清单 409：以请求为准，给打开入口与重试都不是空记忆", async () => {
+  it("状态说开着但清单 409：以请求为准，只给说明，既不是空记忆也不是按钮", async () => {
     mocks.list.mockRejectedValue(
       new ApiError("空间还没打开", { status: 409, code: "space_not_open" }),
     );
     renderTab();
 
-    expect(
-      await screen.findByRole("button", { name: "打开空间" }),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/空间还没打开/)).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
     expect(screen.queryByText("本空间还没有记忆")).toBeNull();
     expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
   });

@@ -818,14 +818,8 @@ describe("空间聊天页", () => {
     );
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
 
-    // 成功之后两条提示都不该留：既不是「还没打开」，也不是「已关闭」。
-    await waitFor(() =>
-      expect(screen.queryByText("空间还没打开。")).toBeNull(),
-    );
-    expect(screen.queryByText("空间已关闭，消息发不出去。")).toBeNull();
-    expect(screen.queryByRole("button", { name: "重新打开" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "打开" })).toBeNull();
-    expect(screen.queryByText("正在打开空间…")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("正在打开空间…")).toBeNull());
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
 
     // 自动打开不弹 toast：用户只是进了这个空间，没有「完成了一件事」。
@@ -902,6 +896,8 @@ describe("空间聊天页", () => {
 
     expect(await screen.findByText("目录不见了")).toBeInTheDocument();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
 
     // 轮询换回来的内容也变了（这里多了一个在飞任务）：内容变化只是重渲染，
     // 不是「再开一次」的信号。
@@ -921,69 +917,80 @@ describe("空间聊天页", () => {
     await waitFor(() => expect(screen.queryByText("目录不见了")).toBeNull());
   });
 
-  it("显式关闭的空间挂载时不自动打开，路由往返也不开", async () => {
-    const first = renderDetail("/spaces/ws_closed");
-
-    expect(
-      await screen.findByText("空间已关闭，消息发不出去。"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "重新打开" }),
-    ).toBeInTheDocument();
-
-    // 留出 effect 与重取的余量：一次都不该发。
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
-    expect(mocks.openSpace).not.toHaveBeenCalled();
-
-    // 离开再回来（路由元素卸载 → ref 归零 → 重挂载）：判据落在 `closed_at` 上
-    // 而不是内存里，所以往返一次也不会把它重开。
-    first.unmount();
-    renderDetail("/spaces/ws_closed");
-    expect(
-      await screen.findByText("空间已关闭，消息发不出去。"),
-    ).toBeInTheDocument();
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
-    expect(mocks.openSpace).not.toHaveBeenCalled();
-  });
-
-  it("「重新打开」是用户动作：点一次发一次，成功后再无关闭提示", async () => {
+  it("closed_at 非空的空间进来照样自动打开，只发一次", async () => {
     renderDetail("/spaces/ws_closed");
 
-    const reopen = await screen.findByRole("button", { name: "重新打开" });
-    expect(mocks.openSpace).not.toHaveBeenCalled();
-
-    fireEvent.click(reopen);
-
-    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
-    expect(mocks.openSpace).toHaveBeenLastCalledWith("ws_closed");
     await waitFor(() =>
-      expect(screen.queryByText("空间已关闭，消息发不出去。")).toBeNull(),
+      expect(mocks.openSpace).toHaveBeenCalledWith("ws_closed"),
     );
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(screen.queryByText("正在打开空间…")).toBeNull());
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
   });
 
-  it("打开成功但实例又没了：只说「还没打开」，不再自动开", async () => {
-    // 服务端这次没有留下实例（两次请求之间重启）：成功回执之后重取回来仍是
-    // 「未打开」。这一份既不该说成「已关闭」，也不该换来第二次自动打开。
+  it("进入后只开一次：轮询把同一空间返成已关闭（被回收）也不重发", async () => {
+    const { client } = renderDetail("/spaces/ws_dormant");
+    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
+
+    mocks.getSpace.mockImplementation(async (wsId: string) =>
+      mocks.spaceView(wsId, {
+        status: "closed",
+        closed_at: "2026-11-05 13:00:00",
+        last_opened_at: "2026-11-05 12:00:00",
+      }),
+    );
+    const fetchesBefore = mocks.getSpace.mock.calls.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["space", "ws_dormant"] });
+    });
+    await waitFor(() =>
+      expect(mocks.getSpace.mock.calls.length).toBeGreaterThan(fetchesBefore),
+    );
+    // 数据说没实例：一句静态说明，不是第二次打开，也不是一条进度。
+    expect(
+      await screen.findByText("空间还没打开，发消息会自动打开。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在打开空间…")).toBeNull();
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+  });
+
+  it("打开成功后实例又没了：不补第二次打开，只留一句静态说明", async () => {
+    // 两次请求之间实例没了：成功回执之后重取回来仍是「未打开」。
     mocks.openSpace.mockImplementationOnce(async (wsId: string) =>
       mocks.spaceView(wsId, { status: "open" }),
     );
-    renderDetail("/spaces/ws_dormant");
+    const { client } = renderDetail("/spaces/ws_dormant");
 
     await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
 
-    expect(await screen.findByText("空间还没打开。")).toBeInTheDocument();
-    expect(screen.queryByText("空间已关闭，消息发不出去。")).toBeNull();
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["space", "ws_dormant"] });
+    });
+    expect(
+      await screen.findByText("空间还没打开，发消息会自动打开。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在打开空间…")).toBeNull();
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+  });
+
+  it("回收站里的空间进来不发 POST /open", async () => {
+    // `POST /open` 对回收站空间回 409 `space_trashed`：这一枪注定失败，所以不发。
+    mocks.getSpace.mockImplementation(async (wsId: string) =>
+      mocks.spaceView(wsId, { state: "trashed" }),
+    );
+    renderDetail("/spaces/ws_trashed");
+
+    // 数据到手：页面已经按「没实例」渲染，正是自动打开该出手的那一刻。
+    // 回收站空间发消息会 409 `space_trashed`，所以这句不能说「发消息会自动打开」。
+    expect(
+      await screen.findByText("这个空间在回收站里，恢复后才能打开。"),
+    ).toBeInTheDocument();
+    // 再留一拍：这一枪若会发，此刻已经发出去了。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
-    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "打开" }));
-    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(2));
+    expect(mocks.openSpace).not.toHaveBeenCalled();
   });
 
   it("有任务在飞时 composer 上方给非阻塞提示，输入框仍可用", async () => {

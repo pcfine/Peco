@@ -5,19 +5,23 @@
 // Peco 的特殊之处（不能再建空间、记忆按空间看）在那里特例化。
 //
 // 文件模式要一个已打开的 Peco 空间作 `X-Peco-Space`；空间没打开时聊天列与文件模式
-// 统一摆 `PecoClosedNotice`，不各写一句。
+// 统一摆自动打开的三态提示（打开中 / 失败 + 重试 / 没实例的一句说明），与空间页同一个组件。
 
 import { useEffect, useRef, type ReactNode } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { ClearConversationDialog } from "@/components/spaces/ClearConversationDialog";
-import { PecoClosedNotice } from "@/components/spaces/PecoClosedNotice";
 import { SpaceChatHeader } from "@/components/spaces/SpaceChatHeader";
 import { SpaceChatShell } from "@/components/spaces/SpaceChatShell";
+import { SpaceOpenNotice } from "@/components/spaces/SpaceOpenNotice";
 import { SpacePanelHeader } from "@/components/spaces/SpacePanelHeader";
 import { SpaceSidePanel } from "@/components/spaces/SpaceSidePanel";
 import { useConversationClear } from "@/components/spaces/useConversationClear";
+import {
+  type OpenSpaceOnEnterState,
+  useOpenSpaceOnEnter,
+} from "@/components/spaces/useSpaceLifecycle";
 import {
   SPACE_PANEL_MODES,
   useSpacePanelState,
@@ -60,13 +64,12 @@ export function PecoChatPage() {
   return <PecoWorkspace peco={peco.data} />;
 }
 
-/** 空间清单还没到手、拉取失败或未打开时，聊天列与文件面板共用这一块。 */
+/** 空间清单还没到手或拉取失败时，聊天列与文件面板共用这一块。 */
 function spaceUnavailableNotice(
   space: Space | null,
-  open: boolean,
+  autoOpen: OpenSpaceOnEnterState,
   spaces: UseQueryResult<Space[], Error>,
 ): ReactNode {
-  if (open) return null;
   if (spaces.error) {
     return (
       <div className="p-3">
@@ -85,7 +88,28 @@ function spaceUnavailableNotice(
       </div>
     );
   }
-  return <PecoClosedNotice space={space} />;
+  // 数据说没开就没有实例，聊天壳不能挂上去（ensure 会吃一次 409）。
+  // 这一列没有 composer，静默与伪装成进度都是死路：自动打开每个 `ws_id` 只发一次，
+  // 闸用掉之后数据若仍说没实例，那条进度永远不会兑现，用户也就没有任何出路。
+  // 三态因此各说各的：`not_open` 只给一句「离开再进入」。
+  return (
+    <div className="p-3">
+      {autoOpen.phase === "opening" && <SpaceOpenNotice phase="opening" />}
+      {autoOpen.phase === "failed" && (
+        <SpaceOpenNotice
+          phase="failed"
+          error={autoOpen.error}
+          onRetry={autoOpen.retry}
+        />
+      )}
+      {autoOpen.phase === "not_open" && (
+        <SpaceOpenNotice
+          phase="not_open"
+          text="Peco 空间还没打开，离开再进入本页会自动打开。"
+        />
+      )}
+    </div>
+  );
 }
 
 type HeaderSpace = Pick<
@@ -96,7 +120,7 @@ type HeaderSpace = Pick<
 /**
  * 左头要一个 `Space` 才能画状态点与标题。空间清单还没到手时用身份顶上：
  * 全页唯一的 h1 与三个动作都长在这一行，缺了它加载窗口里就没有标题。
- * 状态按「已存在」算（`closed` 且没被显式关过）—— 那时确实还没有实例。
+ * 状态按「尚未打开」算 —— 那时确实还没有实例。
  */
 function headerSpaceOf(peco: PecoIdentity, space: Space | null) {
   if (space) return space;
@@ -123,6 +147,7 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
   const space =
     (spaces.data ?? []).find((item) => item.ws_id === peco.ws_id) ?? null;
   const spaceOpen = space?.status === "open";
+  const autoOpen = useOpenSpaceOnEnter(peco.ws_id, space ?? undefined);
 
   const panel = useSpacePanelState(peco.ws_id, "peco", {
     exclusive,
@@ -143,12 +168,14 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
     TASK_RUNNING_STATES.includes(task.task_state),
   ).length;
 
-  const unavailable = spaceUnavailableNotice(space, spaceOpen, spaces);
+  const unavailable = spaceOpen
+    ? null
+    : spaceUnavailableNotice(space, autoOpen, spaces);
 
   // 对话是否在跑由聊天壳按 wsId 上报到活动 store，与空间页同一份事实。
   const streaming = useSpaceStreaming(peco.ws_id);
 
-  // 空间没打开时不发 ensure：先去「打开」，别让用户在清除对话上先吃一个 409。
+  // 空间没打开时不发 ensure：自动打开还在路上，等实例就绪再取会话。
   const clear = useConversationClear(peco.ws_id, streaming, {
     enabled: spaceOpen,
   });

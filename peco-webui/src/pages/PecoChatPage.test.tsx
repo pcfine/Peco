@@ -11,6 +11,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PecoChatPage } from "@/pages/PecoChatPage";
+import { spacesKey } from "@/queries/spaces";
 import type { Space, Task } from "@/types/daemon";
 import type { Message } from "@/types/chat";
 
@@ -22,14 +23,8 @@ const mocks = vi.hoisted(() => ({
     conversation_id: "conv_peco",
     created: false,
   })),
-  createSpace: vi.fn(async (..._args: unknown[]) => ({
-    ws_id: "ws_peco",
-    work_dir: "/tmp/peco/work",
-    team_id: "peco",
-    status: "open",
-    reserved: true,
-  })),
-  /** 同一个页面两种空间状态：未打开那条路要走完整的空态与打开入口。 */
+  openSpace: vi.fn(async (_wsId: string) => ({ ok: true })),
+  /** 同一个页面两种空间状态：未打开那条路要走完整的自动打开提示。 */
   spaceStatus: { value: "open" as "open" | "closed" },
   /** 空间名来自目录：真机上 Peco 空间的 label 就是小写目录名。 */
   spaceLabel: { value: "Peco" },
@@ -75,7 +70,7 @@ vi.mock("@/api/spaces", () => ({
   spaceMemoryDocuments: async () => ({ total: 0, items: [] }),
   spaceArtifacts: async () => ({ items: [], total: 0 }),
   closeSpace: async () => ({ stopped: true }),
-  createSpace: (...args: unknown[]) => mocks.createSpace(...args),
+  openSpace: (wsId: string) => mocks.openSpace(wsId),
 }));
 
 vi.mock("@/api/teams", () => ({
@@ -132,7 +127,7 @@ function renderPeco(path = "/peco") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
+  const result = render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <MemoryRouter initialEntries={[path]}>
@@ -144,6 +139,8 @@ function renderPeco(path = "/peco") {
       </TooltipProvider>
     </QueryClientProvider>,
   );
+  // 用例要能主动重取一轮清单：闸按 `ws_id` 只放行一次，不重取就证明不了。
+  return { ...result, client };
 }
 
 /** 壳的分档读 `window.innerWidth`（`useViewportWidth`）：挂载前改，挂载后补一次 resize。 */
@@ -173,7 +170,7 @@ beforeEach(() => {
   localStorage.clear();
   mocks.spaceStatus.value = "open";
   mocks.ensure.mockClear();
-  mocks.createSpace.mockClear();
+  mocks.openSpace.mockClear();
 });
 
 describe("Peco 主区", () => {
@@ -321,35 +318,62 @@ describe("Peco 主区", () => {
     expect(screen.getByTestId("path")).toHaveTextContent("/peco?panel=tasks");
   });
 
-  it("Peco 空间未打开：聊天列与文件面板都给空态与打开入口", async () => {
+  it("Peco 空间未打开：自动发一次 POST /open，聊天列与文件面板都没有按钮", async () => {
     mocks.spaceStatus.value = "closed";
     renderPeco();
 
     const chatColumn = await screen.findByTestId("peco-chat-column");
-    expect(
-      await within(chatColumn).findByText(/Peco 空间还没打开/),
-    ).toBeInTheDocument();
-    // 没有实例就不发 ensure：先去打开，而不是在 composer 里撞一次 409。
+    // 没有实例就不挂聊天壳：ensure 等实例就绪再说，不在 composer 里撞一次 409。
     expect(screen.queryByTestId("space-chat-shell")).toBeNull();
     expect(mocks.ensure).not.toHaveBeenCalled();
+    // 数据说没实例、自动打开发过一轮：一句静态说明，不是可能永不兑现的进度。
+    expect(
+      await within(chatColumn).findByText(
+        "Peco 空间还没打开，离开再进入本页会自动打开。",
+      ),
+    ).toBeInTheDocument();
+
+    // 打开走 `POST /open`（按 ws_id），不是 `POST /api/spaces`（新建/按目录打开）。
+    await waitFor(() =>
+      expect(mocks.openSpace).toHaveBeenCalledWith("ws_peco"),
+    );
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryAllByRole("button", { name: /打开/ }),
+    ).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("tab", { name: "文件" }));
     expect(screen.getByTestId("peco-panel")).toHaveAttribute(
       "data-mode",
       "files",
     );
-    const openButtons = screen.getAllByRole("button", {
-      name: "打开 Peco 空间",
-    });
-    expect(openButtons.length).toBeGreaterThan(0);
+    // 文件面板摆的是同一份自动打开提示，不是另一个按钮。
+    expect(
+      screen.queryAllByRole("button", { name: /打开/ }),
+    ).toHaveLength(0);
+  });
 
-    fireEvent.click(openButtons[0]);
-    await waitFor(() =>
-      expect(mocks.createSpace).toHaveBeenCalledWith({
-        work_dir: "/tmp/peco/work",
-        team_id: "peco",
-      }),
-    );
+  it("自动打开那一枪用过之后数据仍说没打开：不摆进度，也没有任何「打开」按钮", async () => {
+    // `POST /open` 成功但实例又没了（或 bootstrap 没起来）：数据 15s 一轮，
+    // 这一页就停在「没有在途、没有失败、数据说没实例」。
+    mocks.spaceStatus.value = "closed";
+    const { client } = renderPeco();
+
+    const chatColumn = await screen.findByTestId("peco-chat-column");
+    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: spacesKey });
+    });
+
+    expect(
+      within(chatColumn).getByText(
+        "Peco 空间还没打开，离开再进入本页会自动打开。",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在打开空间…")).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
   });
 
   it("窄屏（work < 824）两块互斥且聊天优先：展开右栏换位，展开对话换回来", async () => {

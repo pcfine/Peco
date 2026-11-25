@@ -13,14 +13,13 @@
 // 已知限制：进 `/peco` 会离开这个路由元素，隐藏空间的流随组件卸载中断。
 
 import { useEffect, useMemo, useRef } from "react";
-import { Loader2 } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ClearConversationDialog } from "@/components/spaces/ClearConversationDialog";
 import { SpaceChatHeader } from "@/components/spaces/SpaceChatHeader";
 import { SpaceChatShell } from "@/components/spaces/SpaceChatShell";
+import { SpaceOpenNotice } from "@/components/spaces/SpaceOpenNotice";
 import { SpacePanelHeader } from "@/components/spaces/SpacePanelHeader";
 import { SpaceSidePanel } from "@/components/spaces/SpaceSidePanel";
 import {
@@ -28,10 +27,7 @@ import {
   useSpacePanelState,
 } from "@/components/spaces/useSpacePanelState";
 import { useConversationClear } from "@/components/spaces/useConversationClear";
-import {
-  type SpaceOpenNoticePhase,
-  useOpenSpaceOnEnter,
-} from "@/components/spaces/useSpaceLifecycle";
+import { useOpenSpaceOnEnter } from "@/components/spaces/useSpaceLifecycle";
 import { WORK_INLINE_MIN, workWidthOf } from "@/components/layout/shellMetrics";
 import { useViewportWidth } from "@/hooks/useViewportWidth";
 import { useInflightTaskCount, useSpace } from "@/queries/spaceDetail";
@@ -41,72 +37,10 @@ import { useUiStore } from "@/stores/uiStore";
 import { errorText } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-/**
- * 未打开的空间进来就自动开：「空间没实例」时每一轮对话都会 409，先把空间打通。
- *
- * 自动打开只是省一次点击，不是取消手动兜底：自动尝试按 `ws_id` 只发生一次，
- * 用户随后在同一页里关掉空间就不会再有第二次，此时这行说明与「重新打开」
- * 是唯一的路。打开中只报一句进度，不占错误色 —— 这是正常过程，不是故障；
- * 失败则把判断交回用户：重试是显式动作，不由轮询代劳。
- *
- * 「还没打开」与「已关闭」分开说：前者是等待，后者是用户的决定，把两者写成
- * 一句话会让刚点过「关闭」的人以为它自己又开了。
- */
-function SpaceOpenNotice({
-  phase,
-  error,
-  onRetry,
-}: {
-  phase: SpaceOpenNoticePhase;
-  error: unknown;
-  onRetry: () => void;
-}) {
-  if (phase === "opening") {
-    return (
-      <p
-        role="status"
-        data-slot="space-opening-notice"
-        className="flex shrink-0 items-center gap-1.5 py-3 text-caption font-medium text-ink-muted"
-      >
-        <Loader2
-          aria-hidden="true"
-          className="size-3 shrink-0 motion-safe:animate-spin"
-        />
-        <span className="min-w-0">正在打开空间…</span>
-      </p>
-    );
-  }
-
-  if (phase === "failed") {
-    return (
-      <div className="flex shrink-0 items-start gap-2 py-3">
-        <div className="min-w-0 flex-1">
-          <ErrorBanner message={errorText(error)} />
-        </div>
-        <Button size="sm" className="h-7" onClick={onRetry}>
-          重试
-        </Button>
-      </div>
-    );
-  }
-
-  const closed = phase === "closed";
-  return (
-    <div className="flex shrink-0 items-center gap-2 py-3">
-      <p className="min-w-0 flex-1 text-caption font-medium text-ink-muted">
-        {closed ? "空间已关闭，消息发不出去。" : "空间还没打开。"}
-      </p>
-      <Button size="sm" className="h-7" onClick={onRetry}>
-        {closed ? "重新打开" : "打开"}
-      </Button>
-    </div>
-  );
-}
-
 export function SpaceDetailPage() {
   const { wsId = "" } = useParams();
   const space = useSpace(wsId);
-  const autoOpen = useOpenSpaceOnEnter(space.data);
+  const autoOpen = useOpenSpaceOnEnter(wsId, space.data);
   const openIds = useOpenSpacesStore((state) => state.openIds);
   const viewport = useViewportWidth();
   const railOpen = useUiStore((state) => state.railOpen);
@@ -221,13 +155,25 @@ export function SpaceDetailPage() {
           clearDisabledReason={clear.disabledReason}
         />
         <div className="flex min-h-0 flex-1 flex-col px-4 pb-3">
-          {/* 未打开的空间没有实例：历史还能看，但每一轮都会 409。
-              所以进来就自动打开，把「打开」这一步从用户手里拿走。 */}
-          {autoOpen.phase !== "open" && (
+          {/* 未打开的空间没有实例：历史还能看，但每一轮都会 409，所以进来就自动开 ——
+              「打开」这一步从用户手里拿走了，这里只剩进度、失败重试与一句现状。
+              自动打开不跟轮询的数据走，否则会撤销回收器的超时关闭（见 `useOpenSpaceOnEnter`）。 */}
+          {autoOpen.phase === "opening" && <SpaceOpenNotice phase="opening" />}
+          {autoOpen.phase === "failed" && (
             <SpaceOpenNotice
-              phase={autoOpen.phase}
+              phase="failed"
               error={autoOpen.error}
               onRetry={autoOpen.retry}
+            />
+          )}
+          {autoOpen.phase === "not_open" && (
+            <SpaceOpenNotice
+              phase="not_open"
+              text={
+                space.data.state === "trashed"
+                  ? "这个空间在回收站里，恢复后才能打开。"
+                  : "空间还没打开，发消息会自动打开。"
+              }
             />
           )}
           {/* 折叠只改这块的显隐：壳按 wsId 常驻，收起对话不会掐断在途的一轮。 */}
@@ -278,7 +224,6 @@ export function SpaceDetailPage() {
         onCancel={clear.cancel}
         onConfirm={clear.confirm}
       />
-
     </div>
   );
 }

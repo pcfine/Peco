@@ -30,6 +30,7 @@ export interface Space {
   closed_at: string | null;
   /** 最近一次成功打开的时刻；从未打开过为 null。 */
   last_opened_at: string | null;
+  /** `true` 时既不可关闭也不可删除：两条路径都回 400 `reserved_space`。 */
   reserved: boolean;
   inflight_dispatch: number;
   inflight_foreign: number;

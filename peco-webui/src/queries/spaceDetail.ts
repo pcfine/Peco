@@ -18,7 +18,7 @@ export function useSpace(wsId: string) {
   return useQuery({
     queryKey: ["space", wsId],
     queryFn: () => getSpace(wsId),
-    // 打开/关闭由本页动作触发，15s 只是兜底（别的浏览器标签也可能改它）。
+    // 开合不由用户在这一页点出来，15s 只是兜底（别的标签页与回收器都会改它）。
     refetchInterval: 15_000,
   });
 }

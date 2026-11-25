@@ -244,7 +244,7 @@ export async function purgeSpace(
   return res.data;
 }
 
-/** 恢复：清掉 `deleted_at`，建回 marker；恢复后仍是「已关闭」，要不要打开是用户的下一件事。 */
+/** 恢复：清掉 `deleted_at`，建回 marker；恢复后仍是「已关闭」，进入该空间时自动打开。 */
 export async function restoreSpace(
   wsId: string,
 ): Promise<{ restored: true; ws_id: string }> {

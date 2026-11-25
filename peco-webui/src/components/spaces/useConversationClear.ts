@@ -24,7 +24,7 @@ export interface ConversationClear {
 }
 
 interface ConversationClearOptions {
-  /** 空间还没打开时不要发 ensure：先去「打开」，别让用户先吃一个 409。 */
+  /** 空间还没打开时不要发 ensure：自动打开还在路上，等实例就绪再取会话。 */
   enabled?: boolean;
 }
 
