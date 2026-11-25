@@ -20,6 +20,7 @@ use peco_daemon::space::SpaceEnv;
 use peco_daemon::space::ledger::SqliteTaskLedger;
 use peco_daemon::space::open::DaemonOpener;
 use peco_daemon::space::peco;
+use peco_daemon::space::reaper::SpaceReaper;
 use peco_daemon::space::registry::SpaceRegistry;
 use peco_daemon::space::tasks::TaskObserver;
 use peco_daemon::state::AppState;
@@ -186,6 +187,14 @@ async fn run() -> Result<(), DaemonError> {
         delivery.clone(),
         shutdown.clone(),
     ));
+    // 与调度器同一条理由：`env` 只持弱引用，否则被关掉的空间会随回收器留在内存里。
+    let reaper = Arc::new(SpaceReaper::new(
+        pool.clone(),
+        hub.clone(),
+        Arc::downgrade(&env),
+        chat_runs.clone(),
+        shutdown.clone(),
+    ));
     let state = AppState {
         pool,
         hub,
@@ -196,6 +205,7 @@ async fn run() -> Result<(), DaemonError> {
         chat_runs,
         wake,
         schedules,
+        reaper,
         shutdown,
         web_auth: Arc::new(WebAuth::new(token, https)),
     };
@@ -233,6 +243,8 @@ async fn run() -> Result<(), DaemonError> {
         });
     }
     state.schedules.spawn();
+    // 放在最后：启动对账与回收先完成，首个 tick 看到的是对账后的台账。
+    state.reaper.spawn();
 
     // `serve` 返回（SSE 全部断流）之后才收尾，否则泵的最后一帧会写到关掉的流上。
     http::serve(state.clone()).await?;

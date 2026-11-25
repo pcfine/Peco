@@ -129,6 +129,20 @@ pub async fn ensure_space_session(
     }
 }
 
+/// 某空间的全部会话 id。
+///
+/// 不过滤 `scope` 与 `archived_at`：调用方要的是「这个空间里有没有会话在跑一轮」，
+/// 而唤醒轮跑的正是 `scope='space'` 会话 —— 漏掉一类会话就等于漏掉一个在途轮。
+pub async fn ids_by_workspace(
+    pool: &SqlitePool,
+    workspace_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM conversations WHERE workspace_id = ?")
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+}
+
 /// 取该空间该 agent 的 `scope='space'` 会话 id；不存在则 `None`。
 ///
 /// 清空端点用它判定「有没有会话要清」，因此它是 `pub` 的：只有 `scope='space'`

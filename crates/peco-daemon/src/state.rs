@@ -19,6 +19,7 @@ use crate::config::DaemonConfig;
 use crate::schedule::scheduler::Scheduler;
 use crate::shutdown::Shutdown;
 use crate::space::SpaceEnv;
+use crate::space::reaper::SpaceReaper;
 use crate::space::registry::SpaceRegistry;
 use crate::space::tasks::TaskObserver;
 use crate::wake::pump::WakePump;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub wake: Arc<WakePump>,
     /// 定时任务的调度器：手动运行的入口在它身上，列表与历史只读库里那两张表。
     pub schedules: Arc<Scheduler>,
+    /// 空间空闲回收器：只有一个长驻循环，不对外提供接口。
+    pub reaper: Arc<SpaceReaper>,
     /// 停机闩：长驻循环与永久 SSE 都 select 它。
     pub shutdown: Shutdown,
     /// Web 访问身份：Bearer 令牌与会话 cookie 的判定都从这里取。

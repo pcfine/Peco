@@ -19,6 +19,7 @@ use peco_core::config::SystemConfig;
 use peco_core::tools::{
     OpenRequest, WorkspaceHandle, WorkspaceHub, WorkspaceOpenError, WorkspaceOpener,
 };
+use peco_daemon::chat::ChatActiveRuns;
 use peco_daemon::config::DaemonConfig;
 use peco_daemon::db;
 use peco_daemon::db::dispatches::{self, NewDispatch, WakeSkipReason, WakeState};
@@ -28,6 +29,7 @@ use peco_daemon::shutdown::Shutdown;
 use peco_daemon::space::SpaceEnv;
 use peco_daemon::space::ledger::SqliteTaskLedger;
 use peco_daemon::space::open::{self, DaemonOpener, ensure_open_indexed};
+use peco_daemon::space::reaper::SpaceReaper;
 use peco_daemon::space::registry::SpaceRegistry;
 use peco_daemon::space::tasks::TaskObserver;
 use peco_daemon::state::AppState;
@@ -271,6 +273,26 @@ impl TestEnv {
         self.web_auth.clone()
     }
 
+    /// 空闲回收器：与 `main` 同一条装配，`chat_runs` 由调用方给 ——
+    /// 用例要驱动的在途轮注册在哪一份注册表上，回收器就必须看哪一份。
+    pub fn reaper(&self, chat_runs: &Arc<ChatActiveRuns>) -> Arc<SpaceReaper> {
+        self.build_reaper(&self.env, chat_runs)
+    }
+
+    fn build_reaper(
+        &self,
+        env: &Arc<SpaceEnv>,
+        chat_runs: &Arc<ChatActiveRuns>,
+    ) -> Arc<SpaceReaper> {
+        Arc::new(SpaceReaper::new(
+            self.pool.clone(),
+            self.hub.clone(),
+            Arc::downgrade(env),
+            chat_runs.clone(),
+            self.shutdown.clone(),
+        ))
+    }
+
     fn with_env(&self, env: Arc<SpaceEnv>) -> AppState {
         let spaces = Arc::new(SpaceRegistry::new(self.hub.clone(), env.clone()));
         let chat_runs = Arc::new(peco_daemon::chat::ChatActiveRuns::new());
@@ -299,6 +321,7 @@ impl TestEnv {
                 delivery,
                 self.shutdown.clone(),
             )),
+            reaper: self.build_reaper(&env, &chat_runs),
             shutdown: self.shutdown.clone(),
             web_auth: self.web_auth(),
         }

@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod memory_audit;
 pub mod open;
 pub mod peco;
+pub mod reaper;
 pub mod reconcile;
 pub mod registry;
 pub mod report;

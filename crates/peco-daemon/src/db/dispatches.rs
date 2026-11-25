@@ -226,6 +226,38 @@ pub async fn inflight_counts(
     })
 }
 
+/// 唤醒尚未到终局的三种态：这一行还没有可投的内容，或者正在被投。
+const AWAITING_DELIVERY: [WakeState; 3] = [
+    WakeState::Awaiting,
+    WakeState::Pending,
+    WakeState::Delivering,
+];
+
+/// 还没投到该空间、但将来会投进来的行数（按发起方 `origin_ws_id` 计）。
+///
+/// 投递目标是台账行的 `origin_ws_id`（唤醒泵按它分组），不是 `target_ws_id`：
+/// 后者问的是「这里正在干活吗」，与「这里还等着接活吗」是两件事，各自的门槛也
+/// 不同。状态字面量从 [`WakeState::as_str`] 取，与库里的 CHECK 同源。
+pub async fn count_awaiting_delivery(
+    pool: &SqlitePool,
+    origin_ws_id: &str,
+) -> Result<i64, sqlx::Error> {
+    let states: Vec<&str> = AWAITING_DELIVERY
+        .iter()
+        .map(|state| state.as_str())
+        .collect();
+    let sql = format!(
+        "SELECT count(*) FROM d_dispatches \
+         WHERE origin_ws_id = ? AND wake_state IN ({})",
+        placeholders(&states)
+    );
+    let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(origin_ws_id);
+    for state in &states {
+        query = query.bind(*state);
+    }
+    query.fetch_one(pool).await
+}
+
 /// 两组计数的唯一差别是「谁发起的」：谓词与状态清单都在 [`count_inflight`] 里拼一次。
 #[derive(Clone, Copy)]
 enum InflightOrigin {
