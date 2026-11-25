@@ -15,6 +15,7 @@ use peco_core::tools::WorkspaceHub;
 use sqlx::SqlitePool;
 
 use crate::chat::active::ChatActiveRuns;
+use crate::chat::run::RunLimits;
 use crate::config::DaemonConfig;
 use crate::schedule::scheduler::Scheduler;
 use crate::shutdown::Shutdown;
@@ -38,6 +39,10 @@ pub struct AppState {
     /// 会话级 chat 控制注册表：暂停/恢复必须从**另一条请求**触达在途 looper，
     /// 而 looper 由 SSE 请求任务独占持有，故只能在这里留一个会话 → 控制通道的表。
     pub chat_runs: Arc<ChatActiveRuns>,
+    /// 唤醒轮的时长上限。三个起轮入口都传这一份值 —— HTTP 直接取这里，投递端与
+    /// 调度器在装配时各自拿一份拷贝。生产值即 `RunLimits::default()`；端到端用例
+    /// 换掉它就能把「上限到点」压到毫秒级。
+    pub run_limits: RunLimits,
     /// 任务终态 → 派发方会话的投递泵。观察者叫醒它，它按台账逐目标分组投递。
     pub wake: Arc<WakePump>,
     /// 定时任务的调度器：手动运行的入口在它身上，列表与历史只读库里那两张表。

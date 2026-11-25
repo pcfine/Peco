@@ -441,6 +441,7 @@ pub async fn stream_chat(
             env: &state.env,
             spaces: &state.spaces,
             chat_runs: &state.chat_runs,
+            limits: state.run_limits,
         },
         &ws_id,
         &conv,

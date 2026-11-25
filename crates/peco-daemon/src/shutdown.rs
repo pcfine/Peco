@@ -98,6 +98,8 @@ async fn drain_steps(state: &AppState) {
     // 先停泵与调度：两者都会起新的一轮，走晚了会与下面的取消抢同一个会话。
     state.wake.stop().await;
     state.schedules.stop().await;
+    // 再停回收器：它自己会关空间，必须在 `close_open_spaces` 之前确定它不再动手。
+    state.reaper.stop().await;
 
     let cancelled = state.chat_runs.cancel_all_for_shutdown();
     let open = wait_runs_drained(state, DRAIN_RUNS).await;

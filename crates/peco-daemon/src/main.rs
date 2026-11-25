@@ -7,7 +7,7 @@ use peco_core::tools::{WorkspaceHub, WorkspaceOpener, install_workspace_hub};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::config::{self, DaemonConfig};
 use peco_daemon::db;
 use peco_daemon::error::DaemonError;
@@ -169,6 +169,8 @@ async fn run() -> Result<(), DaemonError> {
     // 资源模块经这一个适配层取实例：Hub 仍是唯一真源，注册表只做 ws_id → 目录。
     let spaces = Arc::new(SpaceRegistry::new(hub.clone(), env.clone()));
     let chat_runs = Arc::new(ChatActiveRuns::new());
+    // 轮级上限只有这一份来源：`AppState` 与两个起轮入口（投递端、调度器）都拿它。
+    let run_limits = RunLimits::default();
     // 投递端在这里才拿到 `SpaceRegistry` 与 `SpaceEnv`：泵必须早于观察者存在，
     // 故只能晚绑定（`OnceLock`），否则 `pump ↔ AppState` 会成 Arc 环。
     // 定时任务的通知走同一份投递端：落点固定是 Peco 空间的 `@master` 会话。
@@ -177,6 +179,7 @@ async fn run() -> Result<(), DaemonError> {
         spaces.clone(),
         chat_runs.clone(),
         Arc::downgrade(&env),
+        run_limits,
     ));
     let schedules = Arc::new(Scheduler::new(
         pool.clone(),
@@ -185,6 +188,7 @@ async fn run() -> Result<(), DaemonError> {
         env.peco.clone(),
         Arc::downgrade(&env),
         delivery.clone(),
+        run_limits,
         shutdown.clone(),
     ));
     // 与调度器同一条理由：`env` 只持弱引用，否则被关掉的空间会随回收器留在内存里。
@@ -203,6 +207,7 @@ async fn run() -> Result<(), DaemonError> {
         tasks,
         spaces,
         chat_runs,
+        run_limits,
         wake,
         schedules,
         reaper,

@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::db::conversations;
 use peco_daemon::space::peco::PecoIdentity;
 use peco_daemon::wake::deliver::WakeDelivery;
@@ -75,6 +75,38 @@ async fn seed_dispatch(
 }
 
 // ============================================================================
+// 只索引、没打开的空间不进判定
+// ============================================================================
+
+/// `closed_at IS NULL` 不等于这里有实例：daemon 刚重启时每一行都是空的，去关一个
+/// 不存在的实例只会白写 `closed_at` 并污染审计。
+///
+/// 变异方法：删掉 `reap_once` 里 `if !close::is_open(&self.hub, row) { continue; }`
+/// ⇒ 这一行进了判定、判定结果又是「该关」，`scanned` / `closed` / `closed_at`
+/// 三条断言全红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_was_only_indexed_is_not_reaped() {
+    let env = new_env(&["research"]).await;
+    // 只建索引行，不打开实例 —— 这正是 daemon 重启后的形态。
+    let ws_id = env
+        .resolve(&env.work_dir("alpha"), "research")
+        .await
+        .expect("索引应能建出空间行");
+    assert!(!env.is_open(&ws_id).await, "夹具里这个空间必须没被打开过");
+    let reaper = env.reaper(&Arc::new(ChatActiveRuns::new()));
+    backdate(&env, &ws_id, 31).await;
+
+    let report = reaper.reap_once().await;
+    assert_eq!(report.scanned, 0, "没有实例的空间不该进判定：{report:?}");
+    assert_eq!(report.closed, 0, "更不该去关它：{report:?}");
+    assert_eq!(
+        closed_at(&env, &ws_id).await,
+        None,
+        "不得给没打开过的空间写 closed_at（审计里会凭空多出一次关闭）"
+    );
+}
+
+// ============================================================================
 // B1：没有活的打开空间，30 分钟一到按正常关闭关闭
 // ============================================================================
 
@@ -133,6 +165,61 @@ async fn b1_a_recent_message_keeps_the_space_awake() {
         .unwrap();
     let report = reaper.reap_once().await;
     assert_eq!(report.closed, 1, "{report:?}");
+}
+
+/// 台账行的 `created_at` / `terminal_at` 也必须是计时来源：只有这两列记得住「这个
+/// 空间上一次因为派发被碰过」。少一路，一个刚收到任务的空间会在 30 分钟门槛上被
+/// 判空闲关掉 —— 任务结果还没投递出去。
+///
+/// 变异方法：从 `SILENT_SECONDS_SQL` 删掉 `created_at` 那一路 ⇒ 第一段断言变红；
+/// 删掉 `terminal_at` 那一路 ⇒ 第二段断言变红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b1_a_recent_ledger_timestamp_keeps_the_space_awake() {
+    let env = new_env(&["research"]).await;
+    let ws_id = open_space(&env, "alpha").await;
+    let reaper = env.reaper(&Arc::new(ChatActiveRuns::new()));
+    sqlx::query(
+        "INSERT INTO d_dispatches (id, task_id, target_ws_id, target_work_dir, target_team_id, \
+         origin_ws_id, agent_name, origin_kind, task_state, wake_state, result_digest, \
+         created_at, delivered_at, terminal_at) \
+         VALUES ('d_t-clock', 't-clock', 'ws_elsewhere', '/tmp/work', 'research', ?, '@master', \
+         'run_machine_task', 'completed', 'delivered', '重构完成，12 个测试通过', \
+         datetime('now'), datetime('now', '-190 minutes'), datetime('now', '-190 minutes'))",
+    )
+    .bind(&ws_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    backdate(&env, &ws_id, 180).await;
+
+    // 台账行的 created_at 是唯一近期时间戳：不关。
+    let report = reaper.reap_once().await;
+    assert_eq!(report.closed, 0, "台账刚写：{report:?}");
+    assert!(env.is_open(&ws_id).await);
+
+    // created_at 推到过去，terminal_at 换成现在：另一路同样要算数。
+    sqlx::query(
+        "UPDATE d_dispatches SET created_at = datetime('now', '-190 minutes'), \
+         terminal_at = datetime('now') WHERE id = 'd_t-clock'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let report = reaper.reap_once().await;
+    assert_eq!(report.closed, 0, "台账刚终态：{report:?}");
+    assert!(env.is_open(&ws_id).await);
+
+    // 两路都推到 31 分钟之前：关。
+    sqlx::query(
+        "UPDATE d_dispatches SET terminal_at = datetime('now', '-31 minutes') \
+         WHERE id = 'd_t-clock'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let report = reaper.reap_once().await;
+    assert_eq!(report.closed, 1, "台账两路都过期了：{report:?}");
+    assert!(!env.is_open(&ws_id).await);
 }
 
 // ============================================================================
@@ -254,6 +341,7 @@ async fn b2_a_delivery_reopens_a_closed_space() {
         env.spaces(),
         Arc::new(ChatActiveRuns::new()),
         Arc::downgrade(&env.env),
+        RunLimits::default(),
     )));
     pump.tick().await;
 
@@ -343,6 +431,27 @@ async fn b6_a_set_latch_stops_the_tick() {
     assert_eq!(report.closed, 0, "闩已置位就不该再关：{report:?}");
     assert_eq!(report.scanned, 0, "整拍早退，连扫都不扫：{report:?}");
     assert!(env.is_open(&ws_id).await, "关闭由 drain 负责");
+}
+
+/// `stop()` 必须能收敛：停机序列在 `close_open_spaces` 之前等它，等不到就是整条
+/// 序列超预算退出。
+///
+/// 变异方法：`spawn` 的停机分支改成「丢掉内层句柄直接 return」再把这句 await 换成
+/// 等待内层任务 ⇒ 这里仍会返回，故本用例钉的是「能收敛」，不钉「等到了谁」；
+/// 若 `run` 的循环不 select 停机闩，则这一等会到超时，本用例变红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_joins_the_loop_after_the_latch() {
+    let env = new_env(&["research"]).await;
+    open_space(&env, "alpha").await;
+    let reaper = env.reaper(&Arc::new(ChatActiveRuns::new()));
+    reaper.spawn();
+    // 让监督任务先真的把内层循环拉起来。
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    env.shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), reaper.stop())
+        .await
+        .expect("停机后 stop() 必须在限时内返回");
 }
 
 /// 关闭与 `drain` 的次序无关：闩先置位时回收器整拍让路，随后由 drain 拆掉实例。

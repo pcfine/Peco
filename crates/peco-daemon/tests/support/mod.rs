@@ -19,7 +19,7 @@ use peco_core::config::SystemConfig;
 use peco_core::tools::{
     OpenRequest, WorkspaceHandle, WorkspaceHub, WorkspaceOpenError, WorkspaceOpener,
 };
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::config::DaemonConfig;
 use peco_daemon::db;
 use peco_daemon::db::dispatches::{self, NewDispatch, WakeSkipReason, WakeState};
@@ -302,6 +302,7 @@ impl TestEnv {
             spaces.clone(),
             chat_runs.clone(),
             Arc::downgrade(&env),
+            RunLimits::default(),
         ));
         AppState {
             pool: self.pool.clone(),
@@ -311,6 +312,7 @@ impl TestEnv {
             tasks: self.tasks.clone(),
             spaces: spaces.clone(),
             chat_runs: chat_runs.clone(),
+            run_limits: RunLimits::default(),
             wake: self.wake.clone(),
             schedules: Arc::new(peco_daemon::schedule::scheduler::Scheduler::new(
                 self.pool.clone(),
@@ -319,6 +321,7 @@ impl TestEnv {
                 env.peco.clone(),
                 Arc::downgrade(&env),
                 delivery,
+                RunLimits::default(),
                 self.shutdown.clone(),
             )),
             reaper: self.build_reaper(&env, &chat_runs),

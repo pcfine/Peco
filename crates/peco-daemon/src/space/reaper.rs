@@ -155,14 +155,21 @@ impl SpaceReaper {
     }
 
     /// 起后台循环；调用即返回。
+    ///
+    /// 停机分支**先等这一拍结束**再返回：`tokio::spawn` 出的 `run` 被 drop 掉句柄
+    /// 只是脱管，任务照旧跑完手里的 `reap_once`，与随后的 `drain` 抢同一个目录。
     pub fn spawn(self: &Arc<Self>) {
         let reaper = Arc::clone(self);
         let task = tokio::spawn(async move {
             let mut backoff = RESTART_BACKOFF;
             loop {
+                let mut inner = tokio::spawn(Arc::clone(&reaper).run());
                 let outcome = tokio::select! {
-                    _ = reaper.shutdown.cancelled() => return,
-                    outcome = tokio::spawn(Arc::clone(&reaper).run()) => outcome,
+                    _ = reaper.shutdown.cancelled() => {
+                        let _ = inner.await;
+                        return;
+                    }
+                    outcome = &mut inner => outcome,
                 };
                 // 停机时 `run` 正常返回不是故障：不判一下 journal 里会留一句「正在重启它」。
                 if reaper.shutdown.is_cancelled() {
@@ -311,10 +318,6 @@ impl SpaceReaper {
                 Err(DaemonError::InflightTasks { .. }) => {
                     report.skipped_inflight += 1;
                     debug!(ws_id, "space has inflight tasks; not closing it");
-                }
-                // 与 drain 抢同一个目录：`close_open_spaces` 已经接管它了。
-                Err(DaemonError::WsBusy { .. }) => {
-                    debug!(ws_id, "space is being closed elsewhere; skipping it");
                 }
                 Err(e) => warn!(ws_id, error = %e, "cannot close the idle space"),
             }

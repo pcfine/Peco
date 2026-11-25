@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::chat::active::ChatActiveRuns;
+use crate::chat::run::RunLimits;
 use crate::db::schedules::{self, NewRun, ScheduledRunRow, ScheduledTaskRow};
 use crate::shutdown::Shutdown;
 use crate::space::SpaceEnv;
@@ -66,6 +67,8 @@ pub struct Scheduler {
     /// 若成强引用，关掉的空间会随调度器一起钉在内存里。
     env: Weak<SpaceEnv>,
     delivery: Arc<WakeDelivery>,
+    /// 轮级上限：经 `FireDeps` 传给每一轮，与 `AppState` 里那份是同一个值。
+    limits: RunLimits,
     shutdown: Shutdown,
     /// `Mutex` 是因为 `spawn` 拿 `&Arc<Self>`，而 `stop` 要移出句柄。
     task: Mutex<Option<JoinHandle<()>>>,
@@ -80,6 +83,7 @@ impl Scheduler {
         peco: Arc<PecoIdentity>,
         env: Weak<SpaceEnv>,
         delivery: Arc<WakeDelivery>,
+        limits: RunLimits,
         shutdown: Shutdown,
     ) -> Self {
         Self {
@@ -89,6 +93,7 @@ impl Scheduler {
             peco,
             env,
             delivery,
+            limits,
             shutdown,
             task: Mutex::new(None),
         }
@@ -353,6 +358,7 @@ impl Scheduler {
                 spaces: &self.spaces,
                 chat_runs: &self.chat_runs,
                 env: &env,
+                limits: self.limits,
             },
             task,
             run,

@@ -76,7 +76,7 @@ impl RunSink {
 /// 唤醒轮结束的信号：Drop 即广播一条 `wake_turn_done`。
 ///
 /// 挂在 Drop 上而不是在循环末尾写一句调用：早退（查询送不进去、控制通道关闭、
-/// 看门狗到点）与 panic 展开都会跳过末尾语句，而「前端不刷新就看不到这一轮」
+/// 上限到点）与 panic 展开都会跳过末尾语句，而「前端不刷新就看不到这一轮」
 /// 恰恰要在这些路径上也成立。
 struct WakeTurnSignal {
     tasks: Arc<crate::space::tasks::TaskObserver>,
@@ -106,33 +106,55 @@ impl Drop for TurnEndGuard {
     }
 }
 
-/// 唤醒轮在**没有任何注意力**时的上限：留给工具与模型推进。
+/// 唤醒轮的时长上限三件套：生产值就是 `Default` 的那一组，端到端用例注入
+/// 毫秒级的值。
 ///
 /// 只作用于 [`RunAudience::Headless`]。这类轮没有人可救，卡死会永久占住该会话的
 /// 运行条目、让唤醒队列永久让路；用户手打的一轮不设上限 —— 它只由用户 cancel 与
-/// 停机收。上限的取值与 [`crate::wake::DELIVERING_TIMEOUT`] 无关：一个是等投递
-/// 认领，一个是等一条真的在跑的轮，两件事各有一份数。
-const HEADLESS_RUN_LIMIT: Duration = Duration::from_secs(90 * 60);
+/// 停机收。
+///
+/// 做成可注入，是因为「到点 → 取消 → 收尾 → 改写成因」这条链只有整条跑出来才
+/// 算数：写成常量就只能等上限真正到点，没有别的办法驱动它。
+#[derive(Debug, Clone, Copy)]
+pub struct RunLimits {
+    /// 无人接手时留给工具与模型推进的时长。
+    ///
+    /// 与 [`crate::wake::DELIVERING_TIMEOUT`] 无关：一个是等投递认领，一个是等
+    /// 一条真的在跑的轮，两件事各有一份数。
+    pub headless_run: Duration,
+    /// 上限到点之后再给的一段：有人接手就续一次，给「刚被打开的长任务」留出余量。
+    pub headless_grace: Duration,
+    /// 取消之后等 looper 收尾（冻结 + 落盘）的上限，与 [`SHUTDOWN_SETTLE`] 同一个
+    /// 形状：工具卡住时宁可少落一条快照，也不能让注册条目永久占着这个会话。
+    pub cap_settle: Duration,
+}
 
-/// 上限到点之后再给的一段：有人接手就续一次，给「刚被打开的长任务」留出余量。
-const HEADLESS_GRACE: Duration = Duration::from_secs(30 * 60);
-
-/// 取消之后等 looper 收尾（冻结 + 落盘）的上限，与 [`SHUTDOWN_SETTLE`] 同一个形状：
-/// 工具卡住时宁可少落一条快照，也不能让注册条目永久占着这个会话。
-const CAP_SETTLE: Duration = Duration::from_secs(4);
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            headless_run: Duration::from_secs(90 * 60),
+            headless_grace: Duration::from_secs(30 * 60),
+            cap_settle: Duration::from_secs(4),
+        }
+    }
+}
 
 /// 上限中止写进历史的中断成因。与停机那条同理：core 的取消路径只会写「用户取消」，
 /// 而这一轮不是用户停的。
 const CAP_CANCEL_REASON: &str = "wake turn run limit";
 
-/// 上限的到点时刻：`max(起点 + 90m + 30m, 最近一次注意力 + 30m)`。
+/// 上限的到点时刻：`max(起点 + 运行上限 + 宽限, 最近一次注意力 + 宽限)`。
 ///
 /// 取向是单向的：注意力只能把它往后推。若改成「从最近一次注意力重新计时」，一个
 /// 反复被打开的轮会永远不到点 —— 而这条上限存在的唯一理由，就是兜住没人能救的轮。
-fn headless_deadline(start: Instant, last_attention: Option<Instant>) -> Instant {
-    let base = start + HEADLESS_RUN_LIMIT + HEADLESS_GRACE;
+fn headless_deadline(
+    start: Instant,
+    last_attention: Option<Instant>,
+    limits: RunLimits,
+) -> Instant {
+    let base = start + limits.headless_run + limits.headless_grace;
     match last_attention {
-        Some(at) => base.max(at + HEADLESS_GRACE),
+        Some(at) => base.max(at + limits.headless_grace),
         None => base,
     }
 }
@@ -175,6 +197,9 @@ pub(crate) struct RunDeps<'a> {
     pub spaces: &'a SpaceRegistry,
     /// 会话级运行注册表：注册由 [`spawn_run`] 在装配校验之后完成。
     pub chat_runs: &'a ChatActiveRuns,
+    /// 轮级上限：三个起轮入口传的是同一份值（HTTP 取 `AppState` 的那一份，投递端
+    /// 与调度器在装配时各拿一份拷贝）。
+    pub limits: RunLimits,
 }
 
 /// 装配失败面：只覆盖 spawn 之前的一段，跑起来之后的错误走日志与落库。
@@ -398,6 +423,8 @@ pub(crate) async fn spawn_run(
         &conv_id,
     );
 
+    // 上限当场取值：`deps` 借自调用方，进不了 spawn 出的任务。
+    let limits = deps.limits;
     let db_for_bg = deps.pool.clone();
     // 唤醒轮没有客户端，只能靠广播告诉前端「这个会话里多了一条消息」。
     let tasks_for_bg = Arc::clone(&deps.env.tasks);
@@ -495,13 +522,16 @@ pub(crate) async fn spawn_run(
 
         // 轮级上限：起点是注册时刻，注意力只能把它往后推（见 [`headless_deadline`]）。
         // `sleep_until` 而不是 `sleep`：重算时给的是绝对时刻，不必再算一次间隔。
-        let cap_deadline =
-            tokio::time::sleep_until(headless_deadline(pulse.started(), pulse.last_attention()));
+        let cap_deadline = tokio::time::sleep_until(headless_deadline(
+            pulse.started(),
+            pulse.last_attention(),
+            limits,
+        ));
         tokio::pin!(cap_deadline);
         // 已发过「超过上限」并投出取消：此后只等收尾，不再重复发帧。
         let mut capping = false;
         // 取消之后等收尾的上限；只在 `capping` 之后有意义，故初值不参与判定。
-        let settle_deadline = tokio::time::sleep(CAP_SETTLE);
+        let settle_deadline = tokio::time::sleep(limits.cap_settle);
         tokio::pin!(settle_deadline);
         // 是否处在暂停态。暂停无时限：上限在暂停期间整个关掉。
         let mut paused = false;
@@ -771,6 +801,7 @@ pub(crate) async fn spawn_run(
                             cap_deadline.as_mut().reset(headless_deadline(
                                 pulse.started(),
                                 pulse.last_attention(),
+                                limits,
                             ));
                         }
                         if let Some(sse_ev) = map_looper_event(event, &conv_id_for_bg) {
@@ -805,6 +836,7 @@ pub(crate) async fn spawn_run(
                     cap_deadline.as_mut().reset(headless_deadline(
                         pulse.started(),
                         pulse.last_attention(),
+                        limits,
                     ));
                     continue;
                 }
@@ -815,7 +847,12 @@ pub(crate) async fn spawn_run(
                 _ = &mut cap_deadline, if capped && !paused && !capping => {
                     tracing::warn!(
                         conversation_id = %conv_id_for_bg,
-                        limit_secs = (HEADLESS_RUN_LIMIT + HEADLESS_GRACE).as_secs(),
+                        // 注意力会把到点时刻往后推，故报「到点时刻距起点多远」而不是
+                        // 配置里的那个数：后者在有人接手过之后与事实不符。
+                        limit_secs = cap_deadline
+                            .deadline()
+                            .saturating_duration_since(pulse.started())
+                            .as_secs(),
                         "headless run reached the run limit; cancelling the turn"
                     );
                     sink.feed().mark_cancelling();
@@ -832,7 +869,7 @@ pub(crate) async fn spawn_run(
                         );
                     }
                     capping = true;
-                    settle_deadline.as_mut().reset(Instant::now() + CAP_SETTLE);
+                    settle_deadline.as_mut().reset(Instant::now() + limits.cap_settle);
                 }
 
                 // 取消之后 looper 仍要走完收尾（冻结 + 落盘）：超过这一段就放弃这一轮，
@@ -840,7 +877,7 @@ pub(crate) async fn spawn_run(
                 _ = &mut settle_deadline, if capping => {
                     tracing::warn!(
                         conversation_id = %conv_id_for_bg,
-                        settle_secs = CAP_SETTLE.as_secs(),
+                        settle_secs = limits.cap_settle.as_secs(),
                         "looper did not settle after the run cap cancel; ending the turn"
                     );
                     break;
@@ -1157,23 +1194,63 @@ mod tests {
 
     /// 上限的到点时刻：注意力只能把它往后推（四格逐行）。
     ///
-    /// 变异方法：把 `base.max(at + HEADLESS_GRACE)` 改成 `min`（或去掉 `base` 项）→
-    /// 第 2、4 行同时变红：一次早于 base 的注意力会把上限提前，晚于 base 的注意力
-    /// 反而被 base 截断。
+    /// 变异方法：把 `base.max(at + limits.headless_grace)` 改成 `min`（或去掉
+    /// `base` 项）→ 第 2、4 行同时变红：一次早于 base 的注意力会把上限提前，晚于
+    /// base 的注意力反而被 base 截断。
     #[test]
     fn the_headless_cap_moves_later_only_with_attention() {
         let t0 = Instant::now();
         let minutes = |n: u64| Duration::from_secs(n * 60);
         let at = |n: u64| Some(t0 + minutes(n));
+        let limits = RunLimits::default();
 
         // 无注意力：无人可救的轮兜底。
-        assert_eq!(headless_deadline(t0, None), t0 + minutes(120));
+        assert_eq!(headless_deadline(t0, None, limits), t0 + minutes(120));
         // 10 分钟：早于 base，不缩短。
-        assert_eq!(headless_deadline(t0, at(10)), t0 + minutes(120));
+        assert_eq!(headless_deadline(t0, at(10), limits), t0 + minutes(120));
         // 95 分钟：宽限期从注意力起算。
-        assert_eq!(headless_deadline(t0, at(95)), t0 + minutes(125));
+        assert_eq!(headless_deadline(t0, at(95), limits), t0 + minutes(125));
         // 130 分钟：每次都续 30 分钟。
-        assert_eq!(headless_deadline(t0, at(130)), t0 + minutes(160));
+        assert_eq!(headless_deadline(t0, at(130), limits), t0 + minutes(160));
+    }
+
+    /// 到点时刻只认传进来的 `RunLimits`：注入的值不生效，端到端用例就只能等生产
+    /// 上限，等于没测。
+    ///
+    /// 变异方法：`headless_deadline` 内部改回读常量 → 这里的两行全错。
+    #[test]
+    fn the_headless_deadline_reads_the_injected_limits() {
+        let t0 = Instant::now();
+        let limits = RunLimits {
+            headless_run: Duration::from_millis(100),
+            headless_grace: Duration::from_millis(50),
+            cap_settle: Duration::from_secs(2),
+        };
+
+        assert_eq!(
+            headless_deadline(t0, None, limits),
+            t0 + Duration::from_millis(150)
+        );
+        assert_eq!(
+            headless_deadline(t0, Some(t0 + Duration::from_millis(400)), limits),
+            t0 + Duration::from_millis(450),
+            "宽限期同样来自注入值"
+        );
+    }
+
+    /// 上限必须长于投递认领的存活上限：短于它，一条正常的长轮会被认领方判死重投，
+    /// 同一个任务被跑两遍。
+    ///
+    /// 变异方法：把 `RunLimits::default()` 的运行上限调到分钟以下 → 断言变红。
+    #[test]
+    fn the_headless_cap_outlives_the_claim_timeout() {
+        let limits = RunLimits::default();
+        assert!(
+            limits.headless_run + limits.headless_grace > crate::wake::DELIVERING_TIMEOUT,
+            "运行上限 {:?} 必须长于认领超时 {:?}",
+            limits.headless_run + limits.headless_grace,
+            crate::wake::DELIVERING_TIMEOUT
+        );
     }
 
     /// `Live` 轮没有轮级上限：它只由用户 cancel 与停机收。
@@ -1196,10 +1273,15 @@ mod tests {
     fn extra_attention_never_pulls_the_deadline_earlier() {
         let t0 = Instant::now();
         let attentions: [Option<u64>; 5] = [None, Some(10), Some(30), Some(95), Some(130)];
+        let limits = RunLimits::default();
         let deadlines: Vec<Instant> = attentions
             .into_iter()
             .map(|at| {
-                headless_deadline(t0, at.map(|minutes| t0 + Duration::from_secs(minutes * 60)))
+                headless_deadline(
+                    t0,
+                    at.map(|minutes| t0 + Duration::from_secs(minutes * 60)),
+                    limits,
+                )
             })
             .collect();
 

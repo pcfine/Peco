@@ -15,6 +15,7 @@ pub(crate) mod run;
 pub(crate) mod sse;
 
 pub use active::ChatActiveRuns;
+pub use run::RunLimits;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::Method;
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::db::conversations;
 use peco_daemon::db::schedules::{self, ScheduledRunRow, ScheduledTaskRow};
 use peco_daemon::schedule::scheduler::Scheduler;
@@ -61,6 +61,7 @@ fn scheduler(
         spaces.clone(),
         chat_runs.clone(),
         Arc::downgrade(&env.env),
+        RunLimits::default(),
     ));
     Arc::new(Scheduler::new(
         env.pool.clone(),
@@ -69,6 +70,7 @@ fn scheduler(
         peco,
         Arc::downgrade(&env.env),
         delivery,
+        RunLimits::default(),
         env.shutdown.clone(),
     ))
 }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use peco_core::agent::hooks::{DispatchObservation, DispatchOrigin, TaskObservationSink};
 use peco_core::machine::{OutputView, Progress, TaskId, TaskSnapshot, TaskSource, TaskState};
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::db::dispatches::{self, DispatchRow};
 use peco_daemon::space::tasks::TaskObserver;
 use peco_daemon::wake::deliver::WakeDelivery;
@@ -170,6 +170,7 @@ fn wire_delivery(env: &TestEnv) {
         env.spaces(),
         Arc::new(ChatActiveRuns::new()),
         Arc::downgrade(&env.env),
+        RunLimits::default(),
     )));
 }
 

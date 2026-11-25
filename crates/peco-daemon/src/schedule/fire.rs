@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::chat::active::ChatActiveRuns;
 use crate::chat::feed::{LiveFrames, TurnFeed};
-use crate::chat::run::{RunAudience, RunDeps, RunError, spawn_run};
+use crate::chat::run::{RunAudience, RunDeps, RunError, RunLimits, spawn_run};
 use crate::chat::sse::ChatSseEvent;
 use crate::db::conversations;
 use crate::db::schedules::{self, ScheduledRunRow, ScheduledTaskRow};
@@ -50,6 +50,8 @@ pub(crate) struct FireDeps<'a> {
     /// 取 `Arc` 而不是引用：watcher 是 spawn 出去的独立任务，要跟着活到这一轮结束。
     pub chat_runs: &'a Arc<ChatActiveRuns>,
     pub env: &'a SpaceEnv,
+    /// 轮级上限：调度器不是 `AppState` 的持有者，装配时把同一份值带进来。
+    pub limits: RunLimits,
 }
 
 /// 投给目标空间的正文：前缀固定，用户与模型都能一眼看出这是定时触发。
@@ -145,6 +147,7 @@ pub(crate) async fn fire(
             env: deps.env,
             spaces: deps.spaces,
             chat_runs: deps.chat_runs.as_ref(),
+            limits: deps.limits,
         },
         &task.target_ws_id,
         &conv,

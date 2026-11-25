@@ -15,7 +15,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use peco_core::agent::hooks::{DispatchObservation, DispatchOrigin, TaskObservationSink};
 use peco_core::machine::{OutputView, Progress, TaskId, TaskSnapshot, TaskSource, TaskState};
-use peco_daemon::chat::ChatActiveRuns;
+use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::db::conversations::{self, CreateConversationParams};
 use peco_daemon::db::dispatches;
 use peco_daemon::space::peco::PecoIdentity;
@@ -91,6 +91,7 @@ fn wired_pump(env: &TestEnv, peco: Arc<PecoIdentity>) -> (Arc<WakePump>, Arc<Cha
         env.spaces(),
         chat_runs.clone(),
         Arc::downgrade(&env.env),
+        RunLimits::default(),
     )));
     (pump, chat_runs)
 }

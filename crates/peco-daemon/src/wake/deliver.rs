@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use tracing::{info, warn};
 
 use crate::chat::active::ChatActiveRuns;
-use crate::chat::run::{RunAudience, RunDeps, RunError, spawn_run};
+use crate::chat::run::{RunAudience, RunDeps, RunError, RunLimits, spawn_run};
 use crate::db::conversations::{self, ConversationRow};
 use crate::error::DaemonError;
 use crate::space::SpaceEnv;
@@ -80,6 +80,8 @@ pub struct WakeDelivery {
     /// （delivery → env → tasks → pump → delivery）。这套图本就与进程同寿，
     /// 但测试里每建一套都会漏一份，故与 [`SpaceEnv::hub`] 同一手法。
     env: Weak<SpaceEnv>,
+    /// 轮级上限：投递端不是 `AppState` 的持有者，装配时把同一份值带进来。
+    limits: RunLimits,
 }
 
 impl WakeDelivery {
@@ -88,12 +90,14 @@ impl WakeDelivery {
         spaces: Arc<SpaceRegistry>,
         chat_runs: Arc<ChatActiveRuns>,
         env: Weak<SpaceEnv>,
+        limits: RunLimits,
     ) -> Self {
         Self {
             pool,
             spaces,
             chat_runs,
             env,
+            limits,
         }
     }
 
@@ -190,6 +194,7 @@ impl DeliverySink for WakeDelivery {
             env: &env,
             spaces: &self.spaces,
             chat_runs: &self.chat_runs,
+            limits: self.limits,
         };
         match spawn_run(
             deps,
