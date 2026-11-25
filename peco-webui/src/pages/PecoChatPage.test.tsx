@@ -11,6 +11,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PecoChatPage } from "@/pages/PecoChatPage";
+import { ApiError } from "@/lib/api";
 import { spacesKey } from "@/queries/spaces";
 import type { Space, Task } from "@/types/daemon";
 import type { Message } from "@/types/chat";
@@ -24,6 +25,10 @@ const mocks = vi.hoisted(() => ({
     created: false,
   })),
   openSpace: vi.fn(async (_wsId: string) => ({ ok: true })),
+  /** 清单 15s 一轮：失败态要能在这里复现，不能只靠首帧。 */
+  listSpaces: vi.fn(),
+  /** 目录请求：没实例时它一律 409，要看住一次都不发。 */
+  files: vi.fn(),
   /** 同一个页面两种空间状态：未打开那条路要走完整的自动打开提示。 */
   spaceStatus: { value: "open" as "open" | "closed" },
   /** 空间名来自目录：真机上 Peco 空间的 label 就是小写目录名。 */
@@ -59,13 +64,14 @@ vi.mock("@/api/peco", () => ({
 }));
 
 vi.mock("@/api/spaces", () => ({
-  listSpaces: async () => [pecoSpace()],
+  listSpaces: () => mocks.listSpaces(),
   getSpace: async () => pecoSpace(),
   ensureSpaceConversation: (wsId: string) => mocks.ensure(wsId),
   spaceTasks: async (): Promise<Task[]> => [],
   spaceLiveTasks: async () => [],
   cancelSpaceTask: async () => ({ cancelled: true }),
-  spaceFiles: async () => ({ path: "", entries: [], truncated: false }),
+  spaceFiles: (wsId: string, options: { path?: string }) =>
+    mocks.files(wsId, options),
   // 右栏的「记忆」模式在挂载时就会取清单；这里给空列表，本文件测的是面板装配。
   spaceMemoryDocuments: async () => ({ total: 0, items: [] }),
   spaceArtifacts: async () => ({ items: [], total: 0 }),
@@ -171,6 +177,10 @@ beforeEach(() => {
   mocks.spaceStatus.value = "open";
   mocks.ensure.mockClear();
   mocks.openSpace.mockClear();
+  mocks.listSpaces.mockReset();
+  mocks.listSpaces.mockImplementation(async () => [pecoSpace()]);
+  mocks.files.mockReset();
+  mocks.files.mockResolvedValue({ path: "", entries: [], truncated: false });
 });
 
 describe("Peco 主区", () => {
@@ -323,15 +333,13 @@ describe("Peco 主区", () => {
     renderPeco();
 
     const chatColumn = await screen.findByTestId("peco-chat-column");
-    // 没有实例就不挂聊天壳：ensure 等实例就绪再说，不在 composer 里撞一次 409。
     expect(screen.queryByTestId("space-chat-shell")).toBeNull();
     expect(mocks.ensure).not.toHaveBeenCalled();
-    // 数据说没实例、自动打开发过一轮：一句静态说明，不是可能永不兑现的进度。
-    expect(
-      await within(chatColumn).findByText(
-        "Peco 空间还没打开，离开再进入本页会自动打开。",
-      ),
-    ).toBeInTheDocument();
+    const notice = await within(chatColumn).findByText("离开再进入会自动打开");
+    expect(notice).toHaveAttribute(
+      "title",
+      "Peco 空间还没打开，离开再进入本页会自动打开。",
+    );
 
     // 打开走 `POST /open`（按 ws_id），不是 `POST /api/spaces`（新建/按目录打开）。
     await waitFor(() =>
@@ -343,14 +351,35 @@ describe("Peco 主区", () => {
     ).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("tab", { name: "文件" }));
-    expect(screen.getByTestId("peco-panel")).toHaveAttribute(
-      "data-mode",
-      "files",
-    );
-    // 文件面板摆的是同一份自动打开提示，不是另一个按钮。
+    const panel = screen.getByTestId("peco-panel");
+    expect(panel).toHaveAttribute("data-mode", "files");
+    expect(
+      within(panel).getByText("这一列现在读不到文件。"),
+    ).toBeInTheDocument();
+    expect(mocks.files).not.toHaveBeenCalled();
     expect(
       screen.queryAllByRole("button", { name: /打开/ }),
     ).toHaveLength(0);
+  });
+
+  it("Peco 空间没开：打开状态只在标题旁，正文不重复同一句", async () => {
+    mocks.spaceStatus.value = "closed";
+    renderPeco();
+
+    const chatColumn = await screen.findByTestId("peco-chat-column");
+    const header = chatColumn.querySelector("header") as HTMLElement;
+    expect(
+      await within(header).findByText("离开再进入会自动打开"),
+    ).toBeInTheDocument();
+
+    // 同一状态只说一遍：正文只留一句「这一列缺什么」。
+    const body = header.nextElementSibling as HTMLElement;
+    expect(body.querySelector('[data-slot="space-open-notice"]')).toBeNull();
+    expect(within(body).queryByText(/还没打开/)).toBeNull();
+    expect(
+      within(body).getByText("这一列现在没有会话可用。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("space-chat-shell")).toBeNull();
   });
 
   it("自动打开那一枪用过之后数据仍说没打开：不摆进度，也没有任何「打开」按钮", async () => {
@@ -367,13 +396,60 @@ describe("Peco 主区", () => {
     });
 
     expect(
-      within(chatColumn).getByText(
-        "Peco 空间还没打开，离开再进入本页会自动打开。",
-      ),
+      within(chatColumn).getByText("离开再进入会自动打开"),
     ).toBeInTheDocument();
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+  });
+
+  it("清单重取失败不顶掉可用的对话：缓存说 open 就照常摆聊天壳", async () => {
+    // 清单 15s 一轮，重取失败时 TanStack 保留 data 并置 error。
+    const { client } = renderPeco();
+    await screen.findByTestId("space-chat-shell");
+
+    mocks.listSpaces.mockRejectedValue(new Error("清单拉取失败"));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: spacesKey }).catch(() => {});
+    });
+    await waitFor(() =>
+      expect(client.getQueryState(spacesKey)?.status).toBe("error"),
+    );
+    expect(client.getQueryState(spacesKey)?.data).toHaveLength(1);
+
+    const chatColumn = chatColumnOf();
+    expect(
+      within(chatColumn).getByTestId("space-chat-shell"),
+    ).toBeInTheDocument();
+    expect(within(chatColumn).queryByText("清单拉取失败")).toBeNull();
+    expect(
+      within(chatColumn).queryByRole("button", { name: "重试" }),
+    ).toBeNull();
+  });
+
+  it("Peco 空间打开失败：文件模式自己给现状与重试，不发目录请求", async () => {
+    mocks.spaceStatus.value = "closed";
+    mocks.openSpace.mockRejectedValueOnce(
+      new ApiError("目录不见了", { status: 409, code: "work_dir_missing" }),
+    );
+    localStorage.setItem(
+      "peco-webui:space-panel:ws_peco",
+      JSON.stringify({ mode: "files", collapsed: false }),
+    );
+    renderPeco();
+
+    const panel = await screen.findByTestId("peco-panel");
+    expect(panel).toHaveAttribute("data-mode", "files");
+    const body = panel.lastElementChild as HTMLElement;
+    expect(
+      await within(body).findByText("这一列现在读不到文件。"),
+    ).toBeInTheDocument();
+    const retry = await within(body).findByRole("button", { name: "重试" });
+    expect(mocks.files).not.toHaveBeenCalled();
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(2));
+    expect(mocks.openSpace).toHaveBeenLastCalledWith("ws_peco");
   });
 
   it("窄屏（work < 824）两块互斥且聊天优先：展开右栏换位，展开对话换回来", async () => {

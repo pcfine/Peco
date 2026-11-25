@@ -1,16 +1,15 @@
-// 自动打开唯一的界面，三态互斥：在开（进度）、开失败（错误 + 重试）、没实例（一句说明）。
-// 没有「打开」按钮 —— 重开是「进入」这个动作的事，用户能做的只有重试一次失败的请求。
-
-import { Loader2 } from "lucide-react";
-import { ErrorBanner } from "@/components/common/ErrorBanner";
+import type { ReactNode } from "react";
+import { Loader2, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { SpaceOpenNoticePhase } from "@/components/spaces/useSpaceLifecycle";
+import type {
+  OpenSpaceOnEnterState,
+  SpaceOpenNoticePhase,
+} from "@/components/spaces/useSpaceLifecycle";
 import { errorText } from "@/lib/api";
 
-/**
- * 三态各自带齐要用的东西，互斥由类型保证：`not_open` 没有 `onRetry`，
- * 因此那一支画不出按钮（它要说的是「没有在途也没有失败」，没有可重试的动作）。
- */
+/** 双开时对话列可窄到 412，chip 这一档只有 128 宽（12px 下 10 个汉字，不得更宽）。 */
+const CHIP_WIDTH = "max-w-32 @lg/chat:max-w-52";
+
 export type SpaceOpenNoticeProps =
   | { phase: Extract<SpaceOpenNoticePhase, "opening"> }
   | {
@@ -18,46 +17,84 @@ export type SpaceOpenNoticeProps =
       error: unknown;
       onRetry: () => void;
     }
-  | { phase: Extract<SpaceOpenNoticePhase, "not_open">; text: string };
+  | {
+      phase: Extract<SpaceOpenNoticePhase, "not_open">;
+      text: string;
+      title: string;
+    };
 
 export function SpaceOpenNotice(props: SpaceOpenNoticeProps) {
   if (props.phase === "opening") {
-    // 打开中不占错误色：这是正常过程，不是故障。
     return (
       <p
         role="status"
         data-slot="space-open-notice"
-        className="flex shrink-0 items-center gap-1.5 py-3 text-caption font-medium text-ink-muted"
+        className="flex shrink-0 items-center gap-1.5 text-caption font-medium text-ink-muted"
       >
         <Loader2
           aria-hidden="true"
           className="size-3 shrink-0 motion-safe:animate-spin"
         />
-        <span className="min-w-0">正在打开空间…</span>
+        <span className="truncate">正在打开空间…</span>
       </p>
     );
   }
 
   if (props.phase === "not_open") {
-    // 一句话说清现状与出路：两个页面出路不同，文案由调用方给。
     return (
       <p
         data-slot="space-open-notice"
-        className="shrink-0 py-3 text-caption font-medium text-ink-muted"
+        title={props.title}
+        className={`${CHIP_WIDTH} shrink-0 truncate text-caption font-medium text-ink-muted`}
       >
         {props.text}
       </p>
     );
   }
 
+  // 失败原因是服务端原话、长度不定：最窄档只截断，`title` 与「重试」是可读面。
+  const message = errorText(props.error);
   return (
-    <div className="flex shrink-0 items-start gap-2 py-3">
-      <div className="min-w-0 flex-1">
-        <ErrorBanner message={errorText(props.error)} />
-      </div>
-      <Button size="sm" className="h-7" onClick={props.onRetry}>
+    <div
+      data-slot="space-open-notice"
+      className={`${CHIP_WIDTH} flex shrink-0 items-center gap-1.5`}
+    >
+      <XCircle
+        aria-hidden="true"
+        className="size-3 shrink-0 text-destructive"
+      />
+      <span
+        title={message}
+        className="min-w-0 truncate text-caption font-medium text-destructive"
+      >
+        {message}
+      </span>
+      <Button size="sm" onClick={props.onRetry}>
         重试
       </Button>
     </div>
   );
+}
+
+/** `not_open` 的文案由调用方给：空间页与 Peco 页的出路不同。 */
+export function openNoticeOf(
+  state: Pick<OpenSpaceOnEnterState, "phase" | "error" | "retry">,
+  notOpen: { text: string; title: string },
+): ReactNode {
+  switch (state.phase) {
+    case "open":
+      return null;
+    case "opening":
+      return <SpaceOpenNotice phase="opening" />;
+    case "failed":
+      return (
+        <SpaceOpenNotice
+          phase="failed"
+          error={state.error}
+          onRetry={state.retry}
+        />
+      );
+    case "not_open":
+      return <SpaceOpenNotice phase="not_open" {...notOpen} />;
+  }
 }

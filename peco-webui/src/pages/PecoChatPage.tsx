@@ -4,8 +4,7 @@
 // 整宽的页头。能力配置从左头的 `·peco` 链接进团队配置页，与其它团队共用同一份面板；
 // Peco 的特殊之处（不能再建空间、记忆按空间看）在那里特例化。
 //
-// 文件模式要一个已打开的 Peco 空间作 `X-Peco-Space`；空间没打开时聊天列与文件模式
-// 统一摆自动打开的三态提示（打开中 / 失败 + 重试 / 没实例的一句说明），与空间页同一个组件。
+// 文件模式要一个已打开的 Peco 空间作 `X-Peco-Space`；没实例时右栏不挂载面板，由页面兜底。
 
 import { useEffect, useRef, type ReactNode } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
@@ -14,7 +13,7 @@ import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { ClearConversationDialog } from "@/components/spaces/ClearConversationDialog";
 import { SpaceChatHeader } from "@/components/spaces/SpaceChatHeader";
 import { SpaceChatShell } from "@/components/spaces/SpaceChatShell";
-import { SpaceOpenNotice } from "@/components/spaces/SpaceOpenNotice";
+import { openNoticeOf } from "@/components/spaces/SpaceOpenNotice";
 import { SpacePanelHeader } from "@/components/spaces/SpacePanelHeader";
 import { SpaceSidePanel } from "@/components/spaces/SpaceSidePanel";
 import { useConversationClear } from "@/components/spaces/useConversationClear";
@@ -64,10 +63,8 @@ export function PecoChatPage() {
   return <PecoWorkspace peco={peco.data} />;
 }
 
-/** 空间清单还没到手或拉取失败时，聊天列与文件面板共用这一块。 */
-function spaceUnavailableNotice(
+function spacesBlocked(
   space: Space | null,
-  autoOpen: OpenSpaceOnEnterState,
   spaces: UseQueryResult<Space[], Error>,
 ): ReactNode {
   if (spaces.error) {
@@ -88,24 +85,27 @@ function spaceUnavailableNotice(
       </div>
     );
   }
-  // 数据说没开就没有实例，聊天壳不能挂上去（ensure 会吃一次 409）。
-  // 这一列没有 composer，静默与伪装成进度都是死路：自动打开每个 `ws_id` 只发一次，
-  // 闸用掉之后数据若仍说没实例，那条进度永远不会兑现，用户也就没有任何出路。
-  // 三态因此各说各的：`not_open` 只给一句「离开再进入」。
+  return null;
+}
+
+/** 数据说没实例时的占位：闸每个 `ws_id` 只放行一次，用掉之后这一列就停在这里。 */
+function InstancePending() {
   return (
     <div className="p-3">
-      {autoOpen.phase === "opening" && <SpaceOpenNotice phase="opening" />}
+      <p className="text-sm text-ink-muted">这一列现在没有会话可用。</p>
+    </div>
+  );
+}
+
+/** 右栏文件模式的兜底：没实例时整块不挂载面板（目录接口一律 409）；重试要给一份。 */
+function FilesUnavailable({ autoOpen }: { autoOpen: OpenSpaceOnEnterState }) {
+  return (
+    <div className="space-y-2 p-3">
+      <p className="text-sm text-ink-muted">这一列现在读不到文件。</p>
       {autoOpen.phase === "failed" && (
-        <SpaceOpenNotice
-          phase="failed"
-          error={autoOpen.error}
+        <ErrorBanner
+          message={errorText(autoOpen.error)}
           onRetry={autoOpen.retry}
-        />
-      )}
-      {autoOpen.phase === "not_open" && (
-        <SpaceOpenNotice
-          phase="not_open"
-          text="Peco 空间还没打开，离开再进入本页会自动打开。"
         />
       )}
     </div>
@@ -168,9 +168,12 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
     TASK_RUNNING_STATES.includes(task.task_state),
   ).length;
 
-  const unavailable = spaceOpen
-    ? null
-    : spaceUnavailableNotice(space, autoOpen, spaces);
+  // 清单重取失败时 TanStack 保留 data，故以 `status` 为准。
+  const blocked = spaceOpen ? null : spacesBlocked(space, spaces);
+  const openNotice = openNoticeOf(autoOpen, {
+    text: "离开再进入会自动打开",
+    title: "Peco 空间还没打开，离开再进入本页会自动打开。",
+  });
 
   // 对话是否在跑由聊天壳按 wsId 上报到活动 store，与空间页同一份事实。
   const streaming = useSpaceStreaming(peco.ws_id);
@@ -220,6 +223,7 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
         >
           <SpaceChatHeader
             space={headerSpaceOf(peco, space)}
+            titleNotice={openNotice}
             panelCollapsed={panel.collapsed}
             onExpandPanel={togglePanel}
             onCollapseChat={toggleChat}
@@ -231,13 +235,16 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
             titleHint={peco.work_dir}
           />
           <div className="flex min-h-0 flex-1 flex-col px-4 pb-3">
-            {unavailable ?? (
-              <SpaceChatShell
-                wsId={peco.ws_id}
-                visible
-                teamId={space?.team_id ?? peco.team_id}
-              />
-            )}
+            {blocked ??
+              (spaceOpen ? (
+                <SpaceChatShell
+                  wsId={peco.ws_id}
+                  visible
+                  teamId={space?.team_id ?? peco.team_id}
+                />
+              ) : (
+                <InstancePending />
+              ))}
           </div>
         </div>
 
@@ -259,8 +266,8 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
               expandChatRef={expandChatRef}
             />
             <div className="@container/panel min-h-0 flex-1">
-              {panel.mode === "files" && unavailable ? (
-                unavailable
+              {panel.mode === "files" && !spaceOpen ? (
+                (blocked ?? <FilesUnavailable autoOpen={autoOpen} />)
               ) : (
                 <SpaceSidePanel
                   wsId={peco.ws_id}

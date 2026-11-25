@@ -1,9 +1,9 @@
-// 对话列头部：状态点 + 工作名称 + 团队 + 图标组，一行 48px。
+// 对话列头部：状态点 + 工作名称 + 团队 + 图标组，一行 44px。
 //
 // 两个折叠入口贴着头的两端：「收起对话」在最左，「展开右栏」在最右。
 // 两道边槽同宽，中间内容行与正文共用 CHAT_MEASURE —— 一边收放时按钮不挪位，
 // 标题、消息与 composer 也继续落在同一条竖线上。名称可能很长而团队名很短，
-// 所以截断落在 h1 上、团队名整体让位；图标组不随名称长短漂移。
+// 所以截断落在 h1 上、团队名整体让位；图标组钉在最右，不随名称长短漂移。
 
 import type { ReactNode, Ref } from "react";
 import { CircleChevronLeft, Eraser } from "lucide-react";
@@ -49,6 +49,8 @@ interface SpaceChatHeaderProps {
    * 又不该挤进标题（不改变文案，也不改变可访问名）。
    */
   titleHint?: string;
+  /** 打开状态 chip，挂在右侧组里吃掉 `ml-auto` 的富余：进出既不挪同行元素，也不改行高。 */
+  titleNotice?: ReactNode;
 }
 
 export function SpaceChatHeader({
@@ -63,6 +65,7 @@ export function SpaceChatHeader({
   extraActions,
   title,
   titleHint,
+  titleNotice,
 }: SpaceChatHeaderProps) {
   return (
     <header className="flex h-11 shrink-0 items-center border-b border-line px-4">
@@ -89,16 +92,19 @@ export function SpaceChatHeader({
         >
           ·{space.team_id}
         </Link>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          {extraActions}
-          <SpaceHeaderIconButton
-            label="清除对话"
-            icon={Eraser}
-            tone="danger"
-            hint={clearDisabledReason}
-            disabled={clearDisabled || clearDisabledReason !== undefined}
-            onClick={onClearConversation}
-          />
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {titleNotice}
+          <div className="flex shrink-0 items-center gap-0.5">
+            {extraActions}
+            <SpaceHeaderIconButton
+              label="清除对话"
+              icon={Eraser}
+              tone="danger"
+              hint={clearDisabledReason}
+              disabled={clearDisabled || clearDisabledReason !== undefined}
+              onClick={onClearConversation}
+            />
+          </div>
         </div>
       </div>
       <div className="flex w-7 shrink-0 items-center justify-end">

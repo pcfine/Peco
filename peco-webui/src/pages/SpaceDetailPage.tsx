@@ -19,7 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ClearConversationDialog } from "@/components/spaces/ClearConversationDialog";
 import { SpaceChatHeader } from "@/components/spaces/SpaceChatHeader";
 import { SpaceChatShell } from "@/components/spaces/SpaceChatShell";
-import { SpaceOpenNotice } from "@/components/spaces/SpaceOpenNotice";
+import { openNoticeOf } from "@/components/spaces/SpaceOpenNotice";
 import { SpacePanelHeader } from "@/components/spaces/SpacePanelHeader";
 import { SpaceSidePanel } from "@/components/spaces/SpaceSidePanel";
 import {
@@ -133,6 +133,20 @@ export function SpaceDetailPage() {
     );
   }
 
+  // 两个页面的出路不同：回收站的空间发消息会 409 `space_trashed`，这一页说「恢复后」。
+  const openNotice = openNoticeOf(
+    autoOpen,
+    space.data.state === "trashed"
+      ? {
+          text: "恢复后才能打开",
+          title: "这个空间在回收站里，恢复后才能打开。",
+        }
+      : {
+          text: "发消息会自动打开",
+          title: "空间还没打开，发消息会自动打开。",
+        },
+  );
+
   return (
     <div className="flex h-full min-h-0">
       <div
@@ -146,6 +160,7 @@ export function SpaceDetailPage() {
       >
         <SpaceChatHeader
           space={space.data}
+          titleNotice={openNotice}
           panelCollapsed={panel.collapsed}
           onExpandPanel={togglePanel}
           onCollapseChat={toggleChat}
@@ -155,27 +170,6 @@ export function SpaceDetailPage() {
           clearDisabledReason={clear.disabledReason}
         />
         <div className="flex min-h-0 flex-1 flex-col px-4 pb-3">
-          {/* 未打开的空间没有实例：历史还能看，但每一轮都会 409，所以进来就自动开 ——
-              「打开」这一步从用户手里拿走了，这里只剩进度、失败重试与一句现状。
-              自动打开不跟轮询的数据走，否则会撤销回收器的超时关闭（见 `useOpenSpaceOnEnter`）。 */}
-          {autoOpen.phase === "opening" && <SpaceOpenNotice phase="opening" />}
-          {autoOpen.phase === "failed" && (
-            <SpaceOpenNotice
-              phase="failed"
-              error={autoOpen.error}
-              onRetry={autoOpen.retry}
-            />
-          )}
-          {autoOpen.phase === "not_open" && (
-            <SpaceOpenNotice
-              phase="not_open"
-              text={
-                space.data.state === "trashed"
-                  ? "这个空间在回收站里，恢复后才能打开。"
-                  : "空间还没打开，发消息会自动打开。"
-              }
-            />
-          )}
           {/* 折叠只改这块的显隐：壳按 wsId 常驻，收起对话不会掐断在途的一轮。 */}
           {shellIds.map((id) => (
             <SpaceChatShell

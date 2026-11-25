@@ -130,18 +130,13 @@ export function useOpenSpaceOnEnter(
   };
 }
 
-/**
- * 相位只看本轮请求与手上这份数据：在途是 `opening`，上一轮失败是 `failed`，
- * 数据到手但说没实例是 `not_open`，其余是 `open`（含数据未到手的骨架阶段 ——
- * 那时不说话）。
- */
+/** 判序即不变量：数据说 `open` 就是终态，压过在途与陈旧的失败；数据未到手也按它算。 */
 function phaseOf(
   space: Space | undefined,
   run: { opening: boolean; failed: unknown },
 ): SpaceOpenPhase {
-  if (run.opening) return "opening";
-  // `open` 压过陈旧的失败：一次失败的重试不该把活着的空间报成失败。
   if (space?.status === "open") return "open";
+  if (run.opening) return "opening";
   if (run.failed) return "failed";
   if (space === undefined) return "open";
   return "not_open";

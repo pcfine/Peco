@@ -342,6 +342,20 @@ function pageRoot(): HTMLElement {
   return root as HTMLElement;
 }
 
+function chatHeader(): HTMLElement {
+  const header = screen
+    .getByTestId("space-chat-column")
+    .querySelector("header");
+  if (!header) throw new Error("对话列没有头部");
+  return header;
+}
+
+function chatBody(): HTMLElement {
+  const body = chatHeader().nextElementSibling;
+  if (!(body instanceof HTMLElement)) throw new Error("对话列没有正文区");
+  return body;
+}
+
 function storedPanel(wsId = "ws_a"): unknown {
   return JSON.parse(
     localStorage.getItem(`peco-webui:space-panel:${wsId}`) ?? "{}",
@@ -826,6 +840,63 @@ describe("空间聊天页", () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
+  it("缓存里已 open 的空间：POST /open 照发一次，但不画打开进度", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mocks.openSpace.mockImplementation(async (wsId: string) => {
+      await gate;
+      return mocks.openImpl(wsId);
+    });
+
+    renderDetail("/spaces/ws_a", (client) => {
+      // 上一轮留下的缓存：进页第一帧就已经知道它开着。
+      client.setQueryData(
+        ["space", "ws_a"],
+        mocks.spaceView("ws_a", { status: "open" }),
+      );
+    });
+
+    await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledWith("ws_a"));
+    expect(mocks.opened.has("ws_a")).toBe(false);
+    expect(
+      document.querySelector('[data-slot="space-open-notice"]'),
+    ).toBeNull();
+    expect(screen.queryByText("正在打开空间…")).toBeNull();
+
+    await act(async () => {
+      release();
+    });
+
+    await waitFor(() => expect(mocks.opened.has("ws_a")).toBe(true));
+    expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+    expect(
+      document.querySelector('[data-slot="space-open-notice"]'),
+    ).toBeNull();
+  });
+
+  it("打开失败的消息与重试落在标题旁，正文里不再出现它", async () => {
+    mocks.openSpace.mockRejectedValueOnce(
+      new ApiError("目录不见了", { status: 409, code: "work_dir_missing" }),
+    );
+    renderDetail("/spaces/ws_dormant");
+
+    expect(await screen.findByText("目录不见了")).toBeInTheDocument();
+    const header = chatHeader();
+    expect(within(header).getByText("目录不见了")).toBeInTheDocument();
+    expect(
+      within(header).getByRole("button", { name: "重试" }),
+    ).toBeInTheDocument();
+    expect(
+      within(header).getByRole("heading", { level: 1, name: "空间 D" }),
+    ).toBeInTheDocument();
+
+    const body = chatBody();
+    expect(body.querySelector('[data-slot="space-open-notice"]')).toBeNull();
+    expect(within(body).queryByText("目录不见了")).toBeNull();
+  });
+
   it("进入未打开空间：文件面板等到打开完成才发请求，不留 409 原文案", async () => {
     // 与真实 daemon 一致：空间没有实例时目录接口回 409，文案里带着 workspace。
     mocks.files.mockImplementation(async (wsId: string) => {
@@ -947,10 +1018,8 @@ describe("空间聊天页", () => {
     await waitFor(() =>
       expect(mocks.getSpace.mock.calls.length).toBeGreaterThan(fetchesBefore),
     );
-    // 数据说没实例：一句静态说明，不是第二次打开，也不是一条进度。
-    expect(
-      await screen.findByText("空间还没打开，发消息会自动打开。"),
-    ).toBeInTheDocument();
+    const notice = await screen.findByText("发消息会自动打开");
+    expect(notice).toHaveAttribute("title", "空间还没打开，发消息会自动打开。");
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
   });
@@ -967,26 +1036,24 @@ describe("空间聊天页", () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["space", "ws_dormant"] });
     });
-    expect(
-      await screen.findByText("空间还没打开，发消息会自动打开。"),
-    ).toBeInTheDocument();
+    const notice = await screen.findByText("发消息会自动打开");
+    expect(notice).toHaveAttribute("title", "空间还没打开，发消息会自动打开。");
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
   });
 
   it("回收站里的空间进来不发 POST /open", async () => {
-    // `POST /open` 对回收站空间回 409 `space_trashed`：这一枪注定失败，所以不发。
+    // 回收站的空间：`POST /open` 回 409 `space_trashed`，这一枪注定失败。
     mocks.getSpace.mockImplementation(async (wsId: string) =>
       mocks.spaceView(wsId, { state: "trashed" }),
     );
     renderDetail("/spaces/ws_trashed");
 
-    // 数据到手：页面已经按「没实例」渲染，正是自动打开该出手的那一刻。
-    // 回收站空间发消息会 409 `space_trashed`，所以这句不能说「发消息会自动打开」。
-    expect(
-      await screen.findByText("这个空间在回收站里，恢复后才能打开。"),
-    ).toBeInTheDocument();
-    // 再留一拍：这一枪若会发，此刻已经发出去了。
+    const notice = await screen.findByText("恢复后才能打开");
+    expect(notice).toHaveAttribute(
+      "title",
+      "这个空间在回收站里，恢复后才能打开。",
+    );
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
