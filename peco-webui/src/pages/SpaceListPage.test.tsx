@@ -55,6 +55,15 @@ const spaceC: Space = {
   status: "closed",
 };
 
+/** 保留空间（Peco）：daemon 对关闭与删除都回 400，两枚按钮都得换成空槽。 */
+const spaceReserved: Space = {
+  ...spaceA,
+  ws_id: "ws_peco_row",
+  work_dir: "/tmp/peco/work",
+  label: "空间 P",
+  reserved: true,
+};
+
 vi.mock("@/api/peco", () => ({
   getPeco: async () => ({
     ws_id: "ws_peco",
@@ -66,7 +75,7 @@ vi.mock("@/api/peco", () => ({
 }));
 
 vi.mock("@/api/spaces", () => ({
-  listSpaces: async () => [spaceA, spaceB, spaceC],
+  listSpaces: async () => [spaceA, spaceB, spaceC, spaceReserved],
   ensureSpaceConversation: (wsId: string) => ensureSpaceConversation(wsId),
   closeSpace: (wsId: string) => closeSpace(wsId),
   listTrashSpaces: async () => [],
@@ -153,6 +162,29 @@ describe("工作室列表", () => {
     const dormant = screen.getByRole("button", { name: "关闭空间 空间 C" });
     expect(dormant).toBeDisabled();
     expect(dormant).toHaveAttribute("title", "空间未打开，无需关闭");
+  });
+
+  it("保留空间没有关闭按钮，关闭与删除的槽位仍占宽", async () => {
+    renderList();
+
+    const enter = await screen.findByRole("button", {
+      name: "进入空间 空间 P",
+    });
+    expect(
+      screen.queryByRole("button", { name: "关闭空间 空间 P" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /删除空间 空间 P/ }),
+    ).toBeNull();
+
+    const row = enter.closest("li") as HTMLElement;
+    expect(row.children).toHaveLength(3);
+    for (const label of ["关闭", "删除"]) {
+      const slot = within(row).getByText(label);
+      expect(slot).toHaveAttribute("aria-hidden", "true");
+      expect(slot).toHaveClass("invisible");
+      expect(slot).toHaveClass("h-6");
+    }
   });
 
   it("在跑的行状态位是「在运行 · N 个任务在飞」，空闲的行没有", async () => {

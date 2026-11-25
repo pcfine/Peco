@@ -67,7 +67,8 @@ function SpaceRow({
   const inflight = space.inflight_dispatch + space.inflight_foreign;
   const close = useCloseSpace(space.ws_id);
   // 只有空闲的已打开空间能关：关闭会卸载实例，在飞的活没有落点。
-  const closable = group === "running" && inflight === 0;
+  // 保留空间（`reserved`）没有「关闭」这个选项：daemon 对它一律回 400。
+  const closable = !space.reserved && group === "running" && inflight === 0;
   const closeHint =
     group !== "running"
       ? "空间未打开，无需关闭"
@@ -111,18 +112,26 @@ function SpaceRow({
           {relativeTime(activityAt)}
         </span>
       </button>
-      <button
-        type="button"
-        onClick={close.close}
-        disabled={!closable}
-        title={closeHint}
-        aria-label={`关闭空间 ${name}`}
-        className="grid h-6 shrink-0 place-items-center rounded-sm bg-line/60 px-2 text-caption font-medium text-ink-muted transition-colors duration-[120ms] enabled:hover:bg-line enabled:hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        关闭
-      </button>
-      {/* 保留空间删不掉（daemon 400 `reserved_space`）：不给一个注定失败的按钮，
-          但槽位照留 —— 它少一截会把整列「在飞」推到别的行对不齐。 */}
+      {/* 保留空间不给注定失败的按钮，但槽位照留：少一截会把整列「在飞」推歪。 */}
+      {space.reserved ? (
+        <span
+          aria-hidden="true"
+          className="invisible grid h-6 shrink-0 place-items-center rounded-sm px-2 text-caption font-medium"
+        >
+          关闭
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={close.close}
+          disabled={!closable}
+          title={closeHint}
+          aria-label={`关闭空间 ${name}`}
+          className="grid h-6 shrink-0 place-items-center rounded-sm bg-line/60 px-2 text-caption font-medium text-ink-muted transition-colors duration-[120ms] enabled:hover:bg-line enabled:hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          关闭
+        </button>
+      )}
       {space.reserved ? (
         <span
           aria-hidden="true"
