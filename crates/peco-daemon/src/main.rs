@@ -7,6 +7,7 @@ use peco_core::tools::{WorkspaceHub, WorkspaceOpener, install_workspace_hub};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use peco_daemon::boot;
 use peco_daemon::chat::{ChatActiveRuns, RunLimits};
 use peco_daemon::config::{self, DaemonConfig};
 use peco_daemon::db;
@@ -214,6 +215,8 @@ async fn run() -> Result<(), DaemonError> {
         shutdown,
         web_auth: Arc::new(WebAuth::new(token, https)),
     };
+    // 启动序列要复用同一个投递端，而 `attach_delivery` 会拿走这个 Arc 的所有权。
+    let boot_delivery = delivery.clone();
     state.wake.attach_delivery(delivery);
 
     // 观察者已随上一个进程消失，只有台账知道哪些任务在飞：在接客之前对一遍账。
@@ -250,6 +253,10 @@ async fn run() -> Result<(), DaemonError> {
     state.schedules.spawn();
     // 放在最后：启动对账与回收先完成，首个 tick 看到的是对账后的台账。
     state.reaper.spawn();
+
+    // 重启前写下的 boot 消息在这里接上：不 await，它投的每条消息都要跑一整轮
+    // agent，等它会白白把 HTTP 挡在门后；失败只 warn，不影响服务。
+    tokio::spawn(boot::run_start_sequence(state.clone(), boot_delivery));
 
     // `serve` 返回（SSE 全部断流）之后才收尾，否则泵的最后一帧会写到关掉的流上。
     http::serve(state.clone()).await?;

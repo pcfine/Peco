@@ -8,6 +8,7 @@ pub mod agent;
 pub mod api_error;
 pub mod artifact;
 pub mod auth;
+pub mod boot;
 pub mod chat;
 pub mod config;
 pub mod db;
