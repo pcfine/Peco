@@ -1000,7 +1000,7 @@ describe("空间聊天页", () => {
     expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
   });
 
-  it("进入后只开一次：轮询把同一空间返成已关闭（被回收）也不重发", async () => {
+  it("open 刚落地轮询就说 closed：实例立不住，不补第二枪", async () => {
     const { client } = renderDetail("/spaces/ws_dormant");
     await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
 
@@ -1022,6 +1022,36 @@ describe("空间聊天页", () => {
     await screen.findByTitle(/发消息会自动打开/);
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
+  });
+
+  it("open 站住一阵后被回收：轮询翻回 closed 会自动再开一枪", async () => {
+    // 翻转重开要求 open 站住 ≥15s：时钟拿在手里拨过去。
+    let now = 1_760_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const { client } = renderDetail("/spaces/ws_dormant");
+      await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(screen.queryByText("正在打开空间…")).toBeNull(),
+      );
+
+      // 空闲回收把实例关了：下一轮轮询翻回 closed。
+      now += 16_000;
+      mocks.getSpace.mockImplementation(async (wsId: string) =>
+        mocks.spaceView(wsId, {
+          status: "closed",
+          closed_at: "2026-11-05 13:00:00",
+          last_opened_at: "2026-11-05 12:00:00",
+        }),
+      );
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["space", "ws_dormant"] });
+      });
+      await waitFor(() => expect(mocks.openSpace).toHaveBeenCalledTimes(2));
+      expect(mocks.openSpace).toHaveBeenLastCalledWith("ws_dormant");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("打开成功后实例又没了：不补第二次打开，出路留在状态符号的说明里", async () => {

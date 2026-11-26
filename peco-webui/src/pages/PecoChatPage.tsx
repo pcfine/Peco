@@ -88,7 +88,7 @@ function spacesBlocked(
   return null;
 }
 
-/** 数据说没实例时的占位：闸每个 `ws_id` 只放行一次，用掉之后这一列就停在这里。 */
+/** 数据说没实例时的占位：打开在途一闪而过；失败停在这里，出路在头部 chip 的「重试」。 */
 function InstancePending() {
   return (
     <div className="p-3">
