@@ -145,9 +145,12 @@ describe("左栏品牌行", () => {
         "/uploads/brand/x.png",
       ),
     );
-    // 展开槽位 176×32：按钮让宽，折叠态仍是 32px 方块。
-    expect(trigger.className).toContain("w-44");
-    expect(trigger.className).toContain("h-8");
+    // 展开态品牌行铺满左栏宽、不留外距，高度与主区页头对齐。
+    expect(trigger.className).toContain("w-full");
+    expect(trigger.className).toContain("h-full");
+    // 高度与底线必须在同一外层元素（border-box）：否则行高多出 1px，横线错位。
+    expect(trigger.parentElement?.className).toContain("h-topbar");
+    expect(trigger.parentElement?.className).toContain("border-b");
 
     fireEvent.click(trigger);
     expect(useDockStore.getState().open).toBe(true);
@@ -168,8 +171,9 @@ describe("左栏品牌行", () => {
     });
     expect(img.className).toContain("w-[200%]");
     expect(img.className).toContain("object-fill");
-    // 折叠槽位不因品牌图变宽：还是那枚 32px 的方块按钮。
-    expect(trigger.className).toContain("size-8");
+    // 折叠态满宽裁切：按钮铺满左栏宽，高度仍与主区页头对齐。
+    expect(trigger.className).toContain("w-full");
+    expect(trigger.className).toContain("h-full");
   });
 
   it("Peco 页的静态标记也换成品牌图", async () => {
@@ -189,7 +193,7 @@ describe("左栏品牌行", () => {
     renderRail(false, "/spaces/ws_a");
 
     const trigger = await screen.findByRole("button", { name: "Peco 对话" });
-    expect(trigger.className).toContain("size-8");
+    expect(trigger.className).toContain("h-full");
     expect(trigger.querySelector("img")).toHaveAttribute("src", "/favicon.svg");
   });
 

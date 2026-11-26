@@ -48,7 +48,7 @@ export function TopBar({ onOpenNav }: { onOpenNav: () => void }) {
   return (
     <header
       data-slot="topbar"
-      className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-canvas px-3"
+      className="flex h-topbar shrink-0 items-center gap-2 border-b border-line bg-canvas px-3"
     >
       <button
         type="button"

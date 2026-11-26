@@ -144,7 +144,8 @@ html:not(.dark) {
   --spacing-row: 32px;
   --spacing-row-lg: 36px;
   --spacing-row-xl: 40px;
-  --spacing-topbar: 44px;
+  /* 页头/栏头统一高度：左栏品牌行、各面板头与骨架行都取 h-topbar，横线跨栏对齐。 */
+  --spacing-topbar: 45px;
 
   --container-narrow: 520px;
   --container-chat: 760px;

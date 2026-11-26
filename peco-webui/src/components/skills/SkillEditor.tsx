@@ -544,7 +544,7 @@ export function SkillEditor({ scope, name, onBack }: SkillEditorProps) {
         <>
           <header
             data-testid="action-bar"
-            className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-2"
+            className="flex h-topbar shrink-0 items-center gap-2 border-b border-line px-2"
           >
             <BackButton label="返回列表" onClick={handleBack} />
             <span className="min-w-0 flex-1 truncate font-mono text-sm text-ink">
@@ -794,7 +794,7 @@ export function SkillEditor({ scope, name, onBack }: SkillEditorProps) {
               className="w-[280px] max-w-[85vw] gap-0 p-0"
               data-testid="file-tree-sheet"
             >
-              <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3 pr-10">
+              <div className="flex h-topbar shrink-0 items-center gap-2 border-b border-line px-3 pr-10">
                 <SheetTitle className="text-xs font-medium">文件</SheetTitle>
                 <span className="ml-auto text-[11px] tabular-nums text-ink-faint">
                   {files.length + 1}

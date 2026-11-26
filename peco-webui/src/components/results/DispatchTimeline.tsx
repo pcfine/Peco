@@ -84,7 +84,7 @@ export function DispatchTimeline({ tasks, spaces }: DispatchTimelineProps) {
                     type="button"
                     onClick={() => setExpanded(open ? null : task.id)}
                     aria-expanded={open}
-                    className="flex min-h-11 w-full flex-col justify-center gap-0.5 py-1 text-left @min-[900px]/work:h-11 @min-[900px]/work:flex-row @min-[900px]/work:items-center @min-[900px]/work:gap-2 @min-[900px]/work:py-0"
+                    className="flex min-h-topbar w-full flex-col justify-center gap-0.5 py-1 text-left @min-[900px]/work:h-topbar @min-[900px]/work:flex-row @min-[900px]/work:items-center @min-[900px]/work:gap-2 @min-[900px]/work:py-0"
                   >
                     <span className="shrink-0 tabular-nums text-caption font-medium text-ink-faint @min-[900px]/work:w-24">
                       {relativeTime(task.terminal_at ?? task.created_at)}

@@ -30,6 +30,8 @@ import {
   BRAND_FRAME_WIDTH,
   BRAND_MAX_ZOOM,
   BRAND_MIN_ZOOM,
+  BRAND_SLOT_HEIGHT,
+  BRAND_SLOT_WIDTH,
   drawBrand,
   exportBrandImage,
   loadImageFile,
@@ -61,6 +63,7 @@ export function BrandEditorDialog({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [saving, setSaving] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const collapsedRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<{
     pointerX: number;
     pointerY: number;
@@ -99,6 +102,23 @@ export function BrandEditorDialog({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     drawBrand(ctx, image, { mode, zoom, offsetX: offset.x, offsetY: offset.y });
+    // 折叠态预览：取成品中间一半压成方块，与左栏 BrandImage 的裁切同一口径。
+    const collapsed = collapsedRef.current;
+    const cctx = collapsed?.getContext("2d");
+    if (collapsed && cctx) {
+      cctx.clearRect(0, 0, collapsed.width, collapsed.height);
+      cctx.drawImage(
+        canvas,
+        canvas.width / 4,
+        0,
+        canvas.width / 2,
+        canvas.height,
+        0,
+        0,
+        collapsed.width,
+        collapsed.height,
+      );
+    }
     // 依赖逐项列出：`params` 每帧都是新对象，放进依赖里会每渲染都重画。
   }, [image, mode, zoom, offset.x, offset.y]);
 
@@ -178,26 +198,49 @@ export function BrandEditorDialog({
         <DialogHeader>
           <DialogTitle>编辑品牌图片</DialogTitle>
           <DialogDescription>
-            目标框 352×64，预览同尺寸放大两倍显示。拖动图片或用方向键调整位置。
+            拖动图片或用方向键调整位置。预览即左栏展开与折叠两种形态。
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3">
-          <div className="w-fit overflow-hidden rounded-md border border-line bg-panel">
-            <canvas
-              ref={canvasRef}
-              width={BRAND_FRAME_WIDTH * 2}
-              height={BRAND_FRAME_HEIGHT * 2}
-              tabIndex={0}
-              aria-label="品牌图片预览：拖动或用方向键平移"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={endDrag}
-              onPointerCancel={endDrag}
-              onKeyDown={onKeyDown}
-              className="block cursor-grab touch-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden active:cursor-grabbing"
-              style={{ width: BRAND_FRAME_WIDTH, height: BRAND_FRAME_HEIGHT }}
-            />
+          <div className="flex items-end gap-4">
+            <figure className="space-y-1">
+              <div className="w-fit overflow-hidden rounded-md border border-line bg-panel">
+                <canvas
+                  ref={canvasRef}
+                  width={BRAND_FRAME_WIDTH * 2}
+                  height={BRAND_FRAME_HEIGHT * 2}
+                  tabIndex={0}
+                  aria-label="品牌图片预览：拖动或用方向键平移"
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={endDrag}
+                  onPointerCancel={endDrag}
+                  onKeyDown={onKeyDown}
+                  className="block cursor-grab touch-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden active:cursor-grabbing"
+                  style={{ width: BRAND_FRAME_WIDTH, height: BRAND_FRAME_HEIGHT }}
+                />
+              </div>
+              <figcaption className="tabular-nums text-caption text-ink-faint">
+                展开 {BRAND_SLOT_WIDTH}×{BRAND_SLOT_HEIGHT}
+              </figcaption>
+            </figure>
+
+            <figure className="space-y-1">
+              <div className="w-fit overflow-hidden rounded-md border border-line bg-panel">
+                <canvas
+                  ref={collapsedRef}
+                  width={BRAND_SLOT_HEIGHT * 2}
+                  height={BRAND_SLOT_HEIGHT * 2}
+                  aria-label="折叠态预览：中间一半裁切"
+                  className="block"
+                  style={{ width: BRAND_SLOT_HEIGHT, height: BRAND_SLOT_HEIGHT }}
+                />
+              </div>
+              <figcaption className="tabular-nums text-caption text-ink-faint">
+                折叠 {BRAND_SLOT_HEIGHT}×{BRAND_SLOT_HEIGHT}
+              </figcaption>
+            </figure>
           </div>
 
           {loadError !== null && (

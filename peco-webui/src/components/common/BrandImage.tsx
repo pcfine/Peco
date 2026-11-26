@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { BrandMark } from "@/components/common/BrandMark";
 import { BRAND_SLOT_HEIGHT, BRAND_SLOT_WIDTH } from "@/lib/brandImage";
+import { cn } from "@/lib/utils";
 
 interface BrandImageProps {
   /** `/uploads/brand/...`；空串表示未设置，退回默认标记。 */
@@ -13,12 +14,15 @@ interface BrandImageProps {
   collapsed: boolean;
   /** 槽位高度（默认即左栏规格 32px），宽度按展开槽位的比例推出。 */
   size?: number;
+  /** 填满父容器（左栏品牌行）：尺寸交给外层槽位，图铺满不留外距。 */
+  fill?: boolean;
 }
 
 export function BrandImage({
   image,
   collapsed,
   size = BRAND_SLOT_HEIGHT,
+  fill = false,
 }: BrandImageProps) {
   const [broken, setBroken] = useState(false);
 
@@ -30,8 +34,8 @@ export function BrandImage({
   if (collapsed) {
     return (
       <span
-        className="relative shrink-0 overflow-hidden"
-        style={{ width: size, height: size }}
+        className={cn("relative shrink-0 overflow-hidden", fill && "h-full w-full")}
+        style={fill ? undefined : { width: size, height: size }}
       >
         {/* `max-w-none` 抵消 preflight 的 `max-width: 100%`，否则 2 倍宽度会被压回容器。 */}
         <img
@@ -53,11 +57,18 @@ export function BrandImage({
       aria-hidden="true"
       draggable={false}
       onError={() => setBroken(true)}
-      className="shrink-0 select-none object-contain"
-      style={{
-        width: (size * BRAND_SLOT_WIDTH) / BRAND_SLOT_HEIGHT,
-        height: size,
-      }}
+      className={cn(
+        "shrink-0 select-none",
+        fill ? "h-full w-full object-fill" : "object-contain",
+      )}
+      style={
+        fill
+          ? undefined
+          : {
+              width: (size * BRAND_SLOT_WIDTH) / BRAND_SLOT_HEIGHT,
+              height: size,
+            }
+      }
     />
   );
 }

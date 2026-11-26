@@ -158,10 +158,15 @@ export function Rail({
         collapsed ? "w-16" : "w-52",
       )}
     >
-      <div className="flex h-11 shrink-0 items-center justify-center border-b border-line">
+      {/* 品牌行铺满左栏宽、不留外距。高度与边框必须在同一个元素上（border-box，
+          h-topbar 含那 1px 底线），才与主区页头的横线逐像素对齐；图片填满余下高度。
+          展开态一条横图，折叠态满宽裁切。没图时居中一枚默认标记。 */}
+      <div className="h-topbar shrink-0 border-b border-line">
         {/* 会话本体的页面没有抽屉，品牌行退回成标记。 */}
         {onPecoSurface ? (
-          <BrandImage image={brandImage} collapsed={collapsed} />
+          <div className="h-full w-full">
+            <BrandImage image={brandImage} collapsed={collapsed} fill />
+          </div>
         ) : (
           // 品牌行是抽屉开关；工作空间名由下方 Peco 行承担。
           <button
@@ -172,15 +177,11 @@ export function Rail({
             aria-expanded={dockOpen}
             aria-controls="peco-dock"
             className={cn(
-              "grid place-items-center rounded-lg border transition-colors",
-              // 有品牌图时按钮让位给那 176×32 的槽位；没图仍是一枚 32px 标记。
-              brandImage !== "" && !collapsed ? "h-8 w-44" : "size-8",
-              dockOpen
-                ? "border-brand/40 bg-brand/10"
-                : "border-transparent hover:bg-line/50",
+              "grid h-full w-full place-items-center transition-colors",
+              dockOpen ? "bg-brand/10" : "hover:bg-line/50",
             )}
           >
-            <BrandImage image={brandImage} collapsed={collapsed} />
+            <BrandImage image={brandImage} collapsed={collapsed} fill />
           </button>
         )}
       </div>
@@ -298,7 +299,7 @@ export function Rail({
             "shrink-0 border-t border-line",
             collapsed
               ? "flex items-center justify-center py-1"
-              : "flex h-11 items-center px-2",
+              : "flex h-topbar items-center px-2",
           )}
         >
           {!collapsed && (

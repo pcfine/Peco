@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrandSection } from "@/components/settings/BrandSection";
+import { BrandControls } from "@/components/settings/BrandControls";
 import { getBrand, setBrand } from "@/api/brand";
 import { uploadImage } from "@/api/upload";
 
@@ -29,7 +29,7 @@ function renderSection() {
   });
   return render(
     <QueryClientProvider client={client}>
-      <BrandSection />
+      <BrandControls />
     </QueryClientProvider>,
   );
 }
@@ -58,7 +58,7 @@ beforeEach(() => {
   vi.mocked(uploadImage).mockResolvedValue("/uploads/brand/new.png");
 });
 
-describe("品牌区", () => {
+describe("自定义图标", () => {
   it("保存时先上传再写配置，写进去的是上传返回的 URL", async () => {
     const { container } = renderSection();
 
@@ -94,8 +94,9 @@ describe("品牌区", () => {
       await screen.findByRole("button", { name: "上传图片" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "删除" })).toBeNull();
+    // 行内只留展开态一枚预览；折叠态收进编辑弹窗。
     expect(container.querySelectorAll('img[src="/favicon.svg"]').length).toBe(
-      2,
+      1,
     );
   });
 
@@ -108,10 +109,28 @@ describe("品牌区", () => {
     ).toBeInTheDocument();
     expect(
       container.querySelectorAll('img[src="/uploads/brand/old.png"]').length,
-    ).toBe(2);
+    ).toBe(1);
 
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
 
     await waitFor(() => expect(setBrand).toHaveBeenCalledWith(""));
+  });
+
+  it("分辨率说明与折叠预览只在编辑弹窗里，行内不摆", async () => {
+    const { container } = renderSection();
+    await screen.findByRole("button", { name: "上传图片" });
+
+    // 行内没有尺寸文字，也没有折叠态那枚小预览。
+    expect(screen.queryByText(/展开 176×32/)).toBeNull();
+    expect(screen.queryByText(/折叠 32×32/)).toBeNull();
+
+    await openEditor(container);
+
+    // 进了弹窗：两种形态的预览与分辨率说明都在。
+    expect(screen.getByText("展开 176×32")).toBeInTheDocument();
+    expect(screen.getByText("折叠 32×32")).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("折叠态预览：中间一半裁切"),
+    ).toBeInTheDocument();
   });
 });

@@ -127,18 +127,24 @@ beforeEach(() => {
 });
 
 describe("设置页", () => {
-  it("品牌区排在配置范围之前，并注明对所有空间与团队生效", async () => {
+  it("账号区（含自定义图标）排在 Provider 区之前，生效范围收进 tooltip", async () => {
     renderPage();
 
-    const brandHeading = await screen.findByRole("heading", { name: "品牌" });
-    const scopeHeading = await screen.findByRole("heading", {
-      name: "配置范围",
+    const accountHeading = await screen.findByRole("heading", { name: "账号" });
+    const providerHeading = await screen.findByRole("heading", {
+      name: "Provider",
     });
     expect(
-      brandHeading.compareDocumentPosition(scopeHeading) &
+      accountHeading.compareDocumentPosition(providerHeading) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(screen.getByText("对所有空间与团队生效")).toBeInTheDocument();
+    // 自定义图标嵌在账号面板里，不单独占一行。
+    expect(
+      screen.getByRole("heading", { name: "自定义图标" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "对所有空间与团队生效" }),
+    ).toBeInTheDocument();
     expect(get).toHaveBeenCalledWith("/brand", undefined);
   });
 
@@ -164,10 +170,9 @@ describe("设置页", () => {
     expect(get).toHaveBeenCalledWith("/teams", { params: { include: "peco" } });
   });
 
-  it("选中 Peco 时副标题说明它是继承层，拉的是 Peco 自己的 provider", async () => {
+  it("选中 Peco 时 tooltip 说明它是继承层，拉的是 Peco 自己的 provider", async () => {
     get.mockImplementation(async (url: string) => {
       if (url === "/teams") return { data: teams };
-      if (url === "/brand") return { data: { image: "" } };
       if (url === "/brand") return { data: { image: "" } };
       if (url === "/spaces") return { data: [space("ws_p", "peco")] };
       if (url === "/teams/peco/providers")
@@ -179,7 +184,9 @@ describe("设置页", () => {
     renderPage();
 
     expect(
-      await screen.findByText("其它团队未配置的 provider 从这里继承"),
+      await screen.findByRole("button", {
+        name: "其它团队未配置的 provider 从这里继承",
+      }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("combobox", { name: "配置范围" }),
@@ -190,7 +197,6 @@ describe("设置页", () => {
   it("Peco 视图里链上一条可用密钥都没有时摆一条提示", async () => {
     get.mockImplementation(async (url: string) => {
       if (url === "/teams") return { data: teams };
-      if (url === "/brand") return { data: { image: "" } };
       if (url === "/brand") return { data: { image: "" } };
       if (url === "/spaces") return { data: [space("ws_r", "research")] };
       if (url === "/teams/research/providers")
@@ -203,7 +209,7 @@ describe("设置页", () => {
     renderPage();
 
     expect(
-      await screen.findByText(/Peco 和系统层都没有一条能用的 provider 密钥/),
+      await screen.findByText(/Peco 与系统层都没有可用密钥/),
     ).toBeInTheDocument();
   });
 
@@ -273,7 +279,7 @@ describe("设置页", () => {
     expect(screen.queryByText("qwen")).toBeNull();
   });
 
-  it("零团队时仍渲染系统范围，并说明团队建好后自动继承", async () => {
+  it("零团队时仍渲染系统范围，请求打到系统层", async () => {
     teams = [];
     get.mockImplementation(async (url: string) => {
       if (url === "/teams") return { data: teams };
@@ -285,14 +291,9 @@ describe("设置页", () => {
     });
     renderPage();
 
-    expect(
-      await screen.findByText(/还没有团队；先在这里配系统 provider/),
-    ).toBeInTheDocument();
-    expect(get).toHaveBeenCalledWith("/providers", undefined);
-    expect(
-      screen.getByText(
-        "所有团队未配置的 provider 都在这里兜底；这一层不属于任何团队",
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("系统（本机）")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith("/providers", undefined),
+    );
   });
 });

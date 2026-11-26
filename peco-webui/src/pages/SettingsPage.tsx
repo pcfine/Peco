@@ -1,16 +1,15 @@
 // `/settings` —— 配置入口。provider 配置落在两个范围上：系统层（本机一份，所有
-// 团队继承）与团队层（团队能力根）。页面第一件事因此是选「配置范围」，默认跟着
+// 团队继承）与团队层（团队能力根）。范围选择器挂在 Provider 区头部，默认跟着
 // 「当前空间」所属团队走；零团队时系统层是唯一可配的东西。
 //
 // 下拉里还有保留团队 Peco：它不在默认团队清单里，却是团队层的默认兜底。
 
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { InfoTip } from "@/components/common/InfoTip";
 import { PageFrame } from "@/components/layout/PageFrame";
 import { AuthSection } from "@/components/settings/AuthSection";
-import { BrandSection } from "@/components/settings/BrandSection";
 import { ProviderSection } from "@/components/settings/ProviderSection";
 import {
   Select,
@@ -19,7 +18,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   SYSTEM_SCOPE_KEY,
   listProvidersFor,
@@ -37,7 +35,7 @@ import type { Team } from "@/types/daemon";
 const SYSTEM_SCOPE_LABEL = "系统（本机）";
 
 const PECO_UNCONFIGURED =
-  "Peco 和系统层都没有一条能用的 provider 密钥 —— 没配 provider 的团队会一路落空，对话直接报错。请先在『系统（本机）』填一条（其它团队都会继承它），或在 Peco 里配一条。";
+  "Peco 与系统层都没有可用密钥，未配置的团队对话会报错；在系统层或 Peco 配置一条即可。";
 
 /**
  * 继承链上一条可解析的密钥都没有。
@@ -100,82 +98,67 @@ export function SettingsPage() {
   const pecoUnconfigured =
     pecoTeamId !== null && pecoNeedsSetup(pecoProviders.data);
 
+  const scopeHint =
+    scope.kind === "system"
+      ? "本机一份，所有团队继承；改动立刻影响全部团队"
+      : scope.teamId === pecoTeamId
+        ? "其它团队未配置的 provider 从这里继承"
+        : "配置保存在团队能力根，切换团队即切换配置";
+
+  const scopeControl = (
+    <div className="flex items-center gap-1.5">
+      <span className="text-caption font-medium text-ink-faint">范围</span>
+      {rows.length >= 1 ? (
+        <Select
+          value={scopeKey(scope)}
+          onValueChange={(value) =>
+            setPickedScope(
+              value === SYSTEM_SCOPE_KEY
+                ? { kind: "system" }
+                : { kind: "team", teamId: value },
+            )
+          }
+        >
+          <SelectTrigger className="h-8 w-48" aria-label="配置范围">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={SYSTEM_SCOPE_KEY}>
+              {SYSTEM_SCOPE_LABEL}
+            </SelectItem>
+            {rows.map((team) => (
+              <SelectItem key={team.team_id} value={team.team_id}>
+                {teamLabel(team)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <span className="text-sm text-ink">{SYSTEM_SCOPE_LABEL}</span>
+      )}
+      <InfoTip text={scopeHint} />
+    </div>
+  );
+
   return (
     <PageFrame title="设置" contentWidth="mid">
       <div className="space-y-6">
-        <BrandSection />
-
-        <section className="space-y-2">
-          <div className="flex h-8 items-center gap-2 border-b border-line">
-            <h2 className="text-xs font-semibold text-ink-muted">配置范围</h2>
-            <span className="min-w-0 truncate text-caption font-medium text-ink-faint">
-              {scope.kind === "system"
-                ? "本机一份，所有团队都继承；改它会立刻影响全部团队"
-                : scope.teamId === pecoTeamId
-                  ? "其它团队未配置的 provider 从这里继承"
-                  : "provider 配置存在团队能力根里，切换团队就切换配置"}
-            </span>
-          </div>
-
-          {teams.error !== null && (
-            <ErrorBanner
-              message={errorText(teams.error)}
-              onRetry={() => void teams.refetch()}
-            />
-          )}
-
-          {teams.isPending && <Skeleton className="h-8 w-56" />}
-
-          {teams.data && rows.length === 0 && (
-            <EmptyState title="还没有团队；先在这里配系统 provider，团队建好后自动继承" />
-          )}
-
-          <div className="flex h-9 items-center gap-2">
-            {rows.length >= 1 ? (
-              <Select
-                value={scopeKey(scope)}
-                onValueChange={(value) =>
-                  setPickedScope(
-                    value === SYSTEM_SCOPE_KEY
-                      ? { kind: "system" }
-                      : { kind: "team", teamId: value },
-                  )
-                }
-              >
-                <SelectTrigger className="h-8 w-56" aria-label="配置范围">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={SYSTEM_SCOPE_KEY}>
-                    {SYSTEM_SCOPE_LABEL}
-                  </SelectItem>
-                  {rows.map((team) => (
-                    <SelectItem key={team.team_id} value={team.team_id}>
-                      {teamLabel(team)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : (
-              <span className="text-sm text-ink">{SYSTEM_SCOPE_LABEL}</span>
-            )}
-            {scope.kind === "team" && (
-              <span className="font-mono text-mono-sm text-ink-faint">
-                {scope.teamId}
-              </span>
-            )}
-          </div>
-
-          {pecoUnconfigured && (
-            <p className="border-l-2 border-warn-mark pl-2 text-xs text-warn">
-              {PECO_UNCONFIGURED}
-            </p>
-          )}
-        </section>
-
-        <ProviderSection scope={scope} />
-
         <AuthSection />
+
+        {teams.error !== null && (
+          <ErrorBanner
+            message={errorText(teams.error)}
+            onRetry={() => void teams.refetch()}
+          />
+        )}
+
+        {pecoUnconfigured && (
+          <p className="border-l-2 border-warn-mark pl-2 text-xs text-warn">
+            {PECO_UNCONFIGURED}
+          </p>
+        )}
+
+        <ProviderSection scope={scope} scopeControl={scopeControl} />
       </div>
     </PageFrame>
   );

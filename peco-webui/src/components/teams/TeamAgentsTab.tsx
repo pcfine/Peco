@@ -252,9 +252,9 @@ export function TeamAgentsTab({
   if (selected !== null) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        {/* 与上一级 TeamConfigPanel 的侧栏头同形：44px 高、三栏等宽栅格，
+        {/* 与上一级 TeamConfigPanel 的侧栏头同形：45px 高、三栏等宽栅格，
             返回键与标题都靠 items-center 落在同一条中线上。 */}
-        <div className="flex h-11 shrink-0 items-center border-b border-line px-3">
+        <div className="flex h-topbar shrink-0 items-center border-b border-line px-3">
           <div className="grid w-full grid-cols-[28px_1fr_28px] items-center">
             <BackButton label="返回列表" onClick={() => setSelected(null)} />
             <h1 className="min-w-0 truncate text-center text-sm font-semibold text-ink">

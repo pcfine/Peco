@@ -114,7 +114,7 @@ export function ResultsPage() {
         {tasks.isPending && (
           <div className="space-y-px">
             {[0, 1, 2].map((row) => (
-              <Skeleton key={row} className="h-11 w-full" />
+              <Skeleton key={row} className="h-topbar w-full" />
             ))}
           </div>
         )}

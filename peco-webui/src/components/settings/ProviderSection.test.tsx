@@ -362,11 +362,15 @@ describe("ProviderSection", () => {
     providers = [EXISTING, GATEWAY];
     renderSection();
 
-    expect(await screen.findByText("已配置密钥")).toBeInTheDocument();
+    expect(await screen.findByText("deepseek")).toBeInTheDocument();
     // chip 靠底色分组，不再用描边表达「这是标签」。
     expect(screen.getByText("默认").className).toContain("bg-line/60");
     expect(screen.getByText("默认").className).not.toMatch(/\bborder(-|\b)/);
-    expect(screen.getByText("未配置密钥").className).toContain("text-danger");
+    // 密钥健康不出声，只有问题条目挂 danger 图标（文案收进 tooltip/sr-only）。
+    const markers = screen.getAllByTestId("key-status");
+    expect(markers).toHaveLength(1);
+    expect(markers[0].className).toContain("text-danger");
+    expect(markers[0]).toHaveAttribute("aria-label", "未配置密钥");
     expect(screen.getByText("DeepSeek")).toBeInTheDocument();
     expect(screen.getByText("https://api.deepseek.com")).toBeInTheDocument();
     expect(
@@ -684,7 +688,7 @@ describe("配置范围", () => {
     );
     expect(screen.queryByText("未配置密钥")).toBeNull();
     expect(
-      screen.getByText(/给 daemon 的环境变量 DEEPSEEK_API_KEY 赋一个非空值/),
+      screen.getByText(/给环境变量 DEEPSEEK_API_KEY 赋值后重启 daemon/),
     ).toBeInTheDocument();
   });
 
@@ -733,7 +737,7 @@ describe("配置范围", () => {
     fireEvent.click(within(inheritedRow).getByRole("button", { name: "覆盖" }));
     const overrideDialog = await screen.findByRole("dialog");
     expect(
-      within(overrideDialog).getByText(/会写进系统层，所有团队都受影响/),
+      within(overrideDialog).getByText(/写进系统层，所有团队都受影响/),
     ).toBeInTheDocument();
     expect(
       within(overrideDialog).queryByText(/本团队的 providers.toml/),

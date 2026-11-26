@@ -1,4 +1,4 @@
-// 对话列头部：状态点 + 工作名称 + 团队 + 图标组，一行 44px。
+// 对话列头部：状态点 + 工作名称 + 团队 + 图标组，一行 45px。
 //
 // 两个折叠入口贴着头的两端：「收起对话」在最左，「展开右栏」在最右。
 // 两道边槽同宽，中间内容行与正文共用 CHAT_MEASURE —— 一边收放时按钮不挪位，
@@ -71,7 +71,7 @@ export function SpaceChatHeader({
   statusHint,
 }: SpaceChatHeaderProps) {
   return (
-    <header className="flex h-11 shrink-0 items-center border-b border-line px-4">
+    <header className="flex h-topbar shrink-0 items-center border-b border-line px-4">
       {/* 两道边界槽同宽（size-7 = 一枚图标按钮）：内容行因此仍以列中心为轴。 */}
       <div className="flex w-7 shrink-0 items-center">
         <SpaceHeaderIconButton

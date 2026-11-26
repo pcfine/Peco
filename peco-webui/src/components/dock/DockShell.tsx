@@ -133,7 +133,7 @@ export function DockShell() {
           "left 300ms cubic-bezier(0, 0, 0.2, 1), translate 120ms cubic-bezier(0, 0, 0.2, 1)",
       }}
     >
-      <div className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-4">
+      <div className="flex h-topbar shrink-0 items-center gap-1 border-b border-line px-4">
         <button
           type="button"
           onClick={() => setTab("chat")}

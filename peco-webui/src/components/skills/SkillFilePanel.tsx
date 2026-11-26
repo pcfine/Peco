@@ -8,7 +8,7 @@ interface SkillFilePanelProps {
   children: ReactNode;
 }
 
-/** 常驻文件栏：栏头 44px 与编辑器工具栏连成一条直线。 */
+/** 常驻文件栏：栏头 45px 与编辑器工具栏连成一条直线。 */
 export function SkillFilePanel({
   count,
   onCollapse,
@@ -21,7 +21,7 @@ export function SkillFilePanel({
     >
       <div
         data-testid="file-tree-header"
-        className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3"
+        className="flex h-topbar shrink-0 items-center gap-2 border-b border-line px-3"
       >
         <span className="text-xs font-medium text-ink">文件</span>
         <span className="ml-auto text-[11px] tabular-nums text-ink-faint">

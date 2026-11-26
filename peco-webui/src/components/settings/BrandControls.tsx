@@ -1,7 +1,8 @@
-// 品牌区：左栏那张图的上传、裁剪与清除。
+// 自定义图标控件：左栏那张图的上传、裁剪与清除。嵌在账号面板里，不自带壳。
 //
 // 图先按目标框裁成成品再上传，服务端只存一个 URL —— 左栏各处拿到就能画，
-// 不必在显示时再算几何。
+// 不必在显示时再算几何。这里只摆展开态预览；折叠态预览与两种分辨率的说明
+// 都收进上传后的编辑弹窗，行内不摆尺寸文字。
 
 import { useRef, useState, type ChangeEvent } from "react";
 import { Trash2 } from "lucide-react";
@@ -14,7 +15,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { errorText } from "@/lib/api";
 import { useBrand, useSetBrand } from "@/queries/brand";
 
-export function BrandSection() {
+export function BrandControls() {
   const brand = useBrand();
   const setBrand = useSetBrand();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -38,14 +39,7 @@ export function BrandSection() {
   }
 
   return (
-    <section className="space-y-2">
-      <div className="flex h-8 items-center gap-2 border-b border-line">
-        <h2 className="text-xs font-semibold text-ink-muted">品牌</h2>
-        <span className="min-w-0 truncate text-caption font-medium text-ink-faint">
-          对所有空间与团队生效
-        </span>
-      </div>
-
+    <div className="space-y-3">
       {brand.error !== null && (
         <ErrorBanner
           message={errorText(brand.error)}
@@ -53,29 +47,15 @@ export function BrandSection() {
         />
       )}
 
-      {brand.isPending && <Skeleton className="h-14 w-72" />}
+      {brand.isPending && <Skeleton className="h-8 w-44" />}
 
       {brand.data && (
-        <div className="flex flex-wrap items-end gap-4">
-          <figure className="space-y-1">
-            <div className="flex h-8 w-44 items-center justify-center rounded-lg border border-line bg-panel">
-              <BrandImage image={image} collapsed={false} />
-            </div>
-            <figcaption className="tabular-nums text-caption text-ink-faint">
-              展开 176×32
-            </figcaption>
-          </figure>
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div className="flex h-8 w-44 items-center justify-center rounded-md border border-line bg-canvas">
+            <BrandImage image={image} collapsed={false} />
+          </div>
 
-          <figure className="space-y-1">
-            <div className="flex size-8 items-center justify-center rounded-lg border border-line bg-panel">
-              <BrandImage image={image} collapsed />
-            </div>
-            <figcaption className="tabular-nums text-caption text-ink-faint">
-              折叠 32×32
-            </figcaption>
-          </figure>
-
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex items-center gap-2">
             <input
               ref={inputRef}
               type="file"
@@ -109,6 +89,6 @@ export function BrandSection() {
       {picked && (
         <BrandEditorDialog file={picked} onClose={() => setPicked(null)} />
       )}
-    </section>
+    </div>
   );
 }

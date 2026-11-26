@@ -9,12 +9,14 @@
 // 写下的那几条 —— 继承条目在上层文件里，删除只会得到 400，唯一能做的是在本层写
 // 下同名条目把它覆盖掉。
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, Plus, Trash2, Wifi } from "lucide-react";
+import { KeyRound, Pencil, Plus, Trash2, Wifi } from "lucide-react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { InfoTip } from "@/components/common/InfoTip";
+import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -34,6 +36,12 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import {
   apiKeyStatus,
   deleteProviderFor,
@@ -245,10 +253,32 @@ function keyStatusLabel(provider: ProviderInfo, status: ApiKeyStatus): string {
   return status === "missing" ? "未配置密钥" : "已配置密钥";
 }
 
+/** 密钥有问题才出声：一枚 danger 图标 + tooltip；健康的行保持安静。 */
+function KeyProblem({ label }: { label: string }) {
+  return (
+    <TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            data-testid="key-status"
+            tabIndex={0}
+            aria-label={label}
+            className="inline-flex shrink-0 items-center text-danger"
+          >
+            <KeyRound aria-hidden="true" className="size-3.5" />
+            <span className="sr-only">{label}</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
 /** 变量没设时的可操作指向：两条路都不需要用户去找文件。 */
 function envHint(env: string | null | undefined): string {
   const name = env ?? "环境变量";
-  return `给 daemon 的环境变量 ${name} 赋一个非空值后重启 daemon；或在本层改填字面量密钥（同名条目即覆盖）。`;
+  return `给环境变量 ${name} 赋值后重启 daemon，或在本层改填字面量密钥。`;
 }
 
 /**
@@ -266,7 +296,14 @@ export function writable(
   );
 }
 
-export function ProviderSection({ scope }: { scope: ProviderScope }) {
+export function ProviderSection({
+  scope,
+  scopeControl,
+}: {
+  scope: ProviderScope;
+  /** 配置范围选择器：由页面注入，挂在头部右侧。 */
+  scopeControl?: ReactNode;
+}) {
   const queryClient = useQueryClient();
   const providersQuery = useQuery({
     queryKey: providersQueryKey(scope),
@@ -435,10 +472,8 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
   const meta = typeMeta(types, form.providerType);
   // 探针要真的发一次请求：缺密钥或模型时后端只会回「不能为空」类结论。
   const draftTestBlocked = !form.apiKey.trim()
-    ? editing
-      ? editing.has_api_key
-        ? "已存密钥不回显：填入密钥可先测草稿，或保存后用列表里的「试连」验证"
-        : "这个 provider 还没有密钥，填入 API Key 后可试连"
+    ? editing?.has_api_key
+      ? "填入密钥可试连，或保存后在列表试连"
       : "填入 API Key 后可试连"
     : !form.model.trim()
       ? "填入默认模型后可试连"
@@ -449,40 +484,38 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
     editing !== null && apiKeyStatus(editing) === "env_unresolved";
 
   return (
-    <section className="space-y-3">
-      <header className="flex h-8 items-center gap-2 border-b border-line">
-        <h2 className="text-sm font-semibold text-ink">Provider</h2>
-        <span className="tabular-nums text-2xs text-ink-faint">
-          {providers.length}
-        </span>
-        <span className="min-w-0 truncate text-caption font-medium text-ink-faint">
-          {scope.kind === "system"
-            ? "所有团队未配置的 provider 都在这里兜底；这一层不属于任何团队"
-            : "providers.toml · 名称即 agent.md 里 llm.provider 引用的 key"}
-        </span>
-        <Button
-          size="sm"
-          className="ml-auto shrink-0"
-          disabled={types.length === 0}
-          onClick={openCreate}
-        >
-          <Plus />
-          新建 Provider
-        </Button>
-      </header>
-
+    <SettingsPanel
+      title="Provider"
+      flush
+      action={
+        <>
+          {scopeControl}
+          <Button
+            size="sm"
+            className="shrink-0"
+            disabled={types.length === 0}
+            onClick={openCreate}
+          >
+            <Plus />
+            新建 Provider
+          </Button>
+        </>
+      }
+    >
       {loadError !== null && (
-        <ErrorBanner
-          message={errorText(loadError)}
-          onRetry={() => {
-            void providersQuery.refetch();
-            void typesQuery.refetch();
-          }}
-        />
+        <div className="px-4 pt-3">
+          <ErrorBanner
+            message={errorText(loadError)}
+            onRetry={() => {
+              void providersQuery.refetch();
+              void typesQuery.refetch();
+            }}
+          />
+        </div>
       )}
 
       {loading && (
-        <div className="space-y-px">
+        <div className="space-y-2 px-4 py-3">
           {[0, 1, 2].map((row) => (
             <Skeleton key={row} className="h-10 w-full" />
           ))}
@@ -490,16 +523,18 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
       )}
 
       {!loading && !loadError && providers.length === 0 && (
-        <EmptyState
-          title={
-            scope.kind === "system"
-              ? "系统层还没有配置 provider：没配 provider 的团队会在对话时报错"
-              : "这个团队还没有配置 provider，对话会走系统层默认值"
-          }
-        />
+        <div className="px-4 py-3">
+          <EmptyState
+            title={
+              scope.kind === "system"
+                ? "系统层还没有 provider，未配置的团队对话会报错"
+                : "这个团队还没有 provider，对话走系统层默认值"
+            }
+          />
+        </div>
       )}
 
-      <ul>
+      <ul className="divide-y divide-line">
         {providers.map((provider) => {
           const providerMeta = typeMeta(types, provider.provider_type);
           const outcome = tested?.name === provider.name ? tested : null;
@@ -509,49 +544,48 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
           const inherited = !writable(provider, scope);
           const keyStatus = apiKeyStatus(provider);
           return (
-            <li key={provider.name} className="border-b border-line">
-              <div className="flex flex-col justify-center gap-0.5 px-3 py-1 @min-[760px]/work:h-10 @min-[760px]/work:flex-row @min-[760px]/work:items-center @min-[760px]/work:gap-2 @min-[760px]/work:py-0">
-                <div className="flex min-w-0 items-center gap-2 @min-[760px]/work:w-56 @min-[760px]/work:shrink-0">
-                  <span className="min-w-0 truncate font-mono text-sm text-ink">
-                    {provider.name}
-                  </span>
-                  {inherited && (
-                    <span className="shrink-0 rounded-sm bg-line/60 px-1 text-caption font-medium text-ink-faint">
-                      {source === "peco"
-                        ? "继承自 Peco"
-                        : "继承自 系统（本机）"}
+            <li key={provider.name}>
+              <div className="flex items-center gap-3 px-4 py-2.5">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="min-w-0 truncate font-mono text-sm font-medium text-ink">
+                      {provider.name}
                     </span>
-                  )}
-                  {provider.is_default && (
-                    <span className="shrink-0 rounded-sm bg-line/60 px-1 text-caption font-medium text-ink-faint">
-                      默认
-                    </span>
-                  )}
-                  <span
-                    data-testid="key-status"
-                    className={cn(
-                      "shrink-0 text-caption font-medium",
-                      keyStatus === "env_unresolved" || keyStatus === "missing"
-                        ? "text-danger"
-                        : "text-ink-faint",
+                    {provider.is_default && (
+                      <span className="shrink-0 rounded-sm bg-line/60 px-1 text-caption font-medium text-ink-faint">
+                        默认
+                      </span>
                     )}
-                  >
-                    {keyStatusLabel(provider, keyStatus)}
-                  </span>
+                    {inherited && (
+                      <span className="shrink-0 rounded-sm bg-line/60 px-1 text-caption font-medium text-ink-faint">
+                        {source === "peco"
+                          ? "继承自 Peco"
+                          : "继承自 系统（本机）"}
+                      </span>
+                    )}
+                    {(keyStatus === "missing" ||
+                      keyStatus === "env_unresolved") && (
+                      <KeyProblem label={keyStatusLabel(provider, keyStatus)} />
+                    )}
+                  </div>
+                  <div className="flex min-w-0 items-center gap-3 text-caption text-ink-faint">
+                    <span className="shrink-0">
+                      {providerMeta?.display_name ?? provider.provider_type}
+                    </span>
+                    <span className="min-w-0 truncate font-mono">
+                      {provider.base_url ??
+                        (providerMeta
+                          ? `${providerMeta.default_base_url}（类型默认）`
+                          : "类型默认地址")}
+                    </span>
+                    <span className="shrink-0 font-mono">
+                      {provider.default_model ?? "未设默认模型"}
+                    </span>
+                    {provider.api && (
+                      <span className="shrink-0 font-mono">{provider.api}</span>
+                    )}
+                  </div>
                 </div>
-                <span className="truncate text-caption font-medium text-ink-muted @min-[760px]/work:w-24 @min-[760px]/work:shrink-0">
-                  {providerMeta?.display_name ?? provider.provider_type}
-                </span>
-                <span className="truncate font-mono text-caption font-medium text-ink-faint @min-[760px]/work:flex-1">
-                  {provider.base_url ??
-                    (providerMeta
-                      ? `${providerMeta.default_base_url}（类型默认）`
-                      : "类型默认地址")}
-                </span>
-                <span className="truncate text-caption font-medium text-ink-faint @min-[760px]/work:w-40 @min-[760px]/work:shrink-0">
-                  {provider.default_model ?? "未设默认模型"}
-                  {provider.api ? ` · ${provider.api}` : ""}
-                </span>
                 <div className="flex shrink-0 items-center gap-1">
                   {inherited ? (
                     // 覆盖 = 在本层文件里写下同名条目；上层文件不在这里，改不到。
@@ -602,14 +636,14 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
                 </div>
               </div>
               {keyStatus === "env_unresolved" && (
-                <p className="border-t border-line px-3 py-1 text-caption font-medium text-danger">
+                <p className="px-4 pb-2.5 text-caption font-medium text-danger">
                   {envHint(provider.api_key_env)}
                 </p>
               )}
               {outcome && (
                 <p
                   className={cn(
-                    "border-t border-line px-3 py-1 text-caption font-medium",
+                    "px-4 pb-2.5 text-caption font-medium",
                     outcome.ok ? "text-ink-muted" : "text-danger",
                   )}
                 >
@@ -639,12 +673,12 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
             </DialogTitle>
             <DialogDescription>
               {editing
-                ? "留空的字段保持已存值；密钥不回读，只能覆盖不能查看。"
+                ? "留空字段保持原值；密钥不可回读。"
                 : overrideTarget
                   ? scope.kind === "system"
-                    ? "同名条目会写进系统层，所有团队都受影响；它是继承链的最底层，没有上一层可继承。"
-                    : "同名条目会写进本团队的 providers.toml，从此这一层说了算；未填的字段继续继承上一层。"
-                  : "类型选好后地址与模型已按默认值填好，填入 API Key 即可。"}
+                    ? "同名条目写进系统层，所有团队都受影响。"
+                    : "同名条目写进本团队，覆盖继承配置。"
+                  : "地址与模型已按类型预填，填入 API Key 即可。"}
             </DialogDescription>
           </DialogHeader>
 
@@ -679,33 +713,36 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
               </div>
 
               <div className="space-y-1">
-                <label className="block space-y-1">
-                  <span className="text-caption font-medium text-ink-faint">
+                <div className="flex items-center gap-1">
+                  <label
+                    htmlFor="provider-name"
+                    className="text-caption font-medium text-ink-faint"
+                  >
                     名称
-                  </span>
-                  <Input
-                    value={form.name}
-                    onChange={(event) => update({ name: event.target.value })}
-                    placeholder={form.providerType || "deepseek"}
-                    disabled={nameLocked || save.isPending}
-                    autoComplete="off"
-                    className="h-8 font-mono text-xs"
-                  />
-                </label>
-                <p className="text-caption font-medium text-ink-faint">
-                  {editing
-                    ? "名称是 agent.md 里 llm.provider 引用的 key，创建后不可修改"
-                    : overrideTarget
-                      ? "名称锁定为该条目名：覆盖靠同名条目生效"
-                      : nameTaken
-                        ? "已存在同名 Provider，保存将更新它的配置（不是新建）"
-                        : "同名端点请另起别名"}
-                </p>
+                  </label>
+                  <InfoTip text="名称即 agent.md 里 llm.provider 引用的 key，创建后不可修改" />
+                </div>
+                <Input
+                  id="provider-name"
+                  value={form.name}
+                  onChange={(event) => update({ name: event.target.value })}
+                  placeholder={form.providerType || "deepseek"}
+                  disabled={nameLocked || save.isPending}
+                  autoComplete="off"
+                  className="h-8 font-mono text-xs"
+                />
+                {nameTaken && (
+                  <p className="text-caption font-medium text-warn">
+                    已存在同名 Provider，保存将更新它的配置
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1">
                 <label className="block space-y-1">
-                  <span className="text-2xs text-ink-faint">API Key</span>
+                  <span className="text-caption font-medium text-ink-faint">
+                    API Key
+                  </span>
                   <Input
                     type="password"
                     value={form.apiKey}
@@ -721,18 +758,18 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
                     className="h-8 font-mono text-xs"
                   />
                 </label>
-                <p className="text-caption font-medium text-ink-faint">
-                  {editing
-                    ? editing.has_api_key
-                      ? "已配置密钥；留空表示不修改"
-                      : "这个 provider 还没有密钥；留空保存不会凭空生成"
-                    : "可填 ${ENV_VAR}，由服务端从环境变量读取"}
-                </p>
+                {editing?.has_api_key && (
+                  <p className="text-caption font-medium text-ink-faint">
+                    已配置密钥；留空表示不修改
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1">
                 <label className="block space-y-1">
-                  <span className="text-2xs text-ink-faint">Base URL</span>
+                  <span className="text-caption font-medium text-ink-faint">
+                    Base URL
+                  </span>
                   <Input
                     value={form.baseUrl}
                     onChange={(event) =>
@@ -743,11 +780,6 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
                     className="h-8 font-mono text-xs"
                   />
                 </label>
-                <p className="text-caption font-medium text-ink-faint">
-                  {meta
-                    ? `留空则用 ${meta.default_base_url}；自建兼容端点可改成自己的地址`
-                    : "留空则用该类型的默认地址"}
-                </p>
               </div>
 
               <div className="space-y-1">
@@ -769,9 +801,6 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
                     <option key={model} value={model} />
                   ))}
                 </datalist>
-                <p className="text-caption font-medium text-ink-faint">
-                  agent.md 未指定 llm.model 时用它
-                </p>
               </div>
 
               <div className="space-y-1">
@@ -801,9 +830,6 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
                     ))}
                   </SelectContent>
                 </Select>
-                <p className="text-caption font-medium text-ink-faint">
-                  两种风格的请求体不同；不确定就跟随默认
-                </p>
               </div>
             </div>
 
@@ -821,13 +847,11 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
               <label htmlFor="provider-default" className="text-xs text-ink">
                 设为默认 provider
               </label>
-              <span className="text-caption font-medium text-ink-faint">
-                {editing?.is_default
-                  ? "它已经是默认 provider"
-                  : defaultBlocked
-                    ? "它的密钥解析不出来，先修好密钥再设为默认"
-                    : "agent.md 未指定 provider 的 agent 走它"}
-              </span>
+              {defaultBlocked && (
+                <span className="text-caption font-medium text-warn">
+                  密钥未解析，先修复再设为默认
+                </span>
+              )}
             </div>
 
             {draftResult && (
@@ -908,8 +932,8 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
             <DialogTitle>删除 Provider「{deleteTarget?.name}」？</DialogTitle>
             <DialogDescription>
               {scope.kind === "system"
-                ? "系统层里的这条配置会被删掉，不可恢复；所有团队都受影响；若删的是默认条目，默认会自动改成剩余里字典序最小的一条。"
-                : "providers.toml 里的这条配置会被删掉，不可恢复；引用它的 agent.md 会退回默认 provider。"}
+                ? "删除后不可恢复，所有团队都受影响。"
+                : "删除后不可恢复；引用它的 agent 会退回默认 provider。"}
             </DialogDescription>
           </DialogHeader>
           {remove.error !== null && (
@@ -937,6 +961,6 @@ export function ProviderSection({ scope }: { scope: ProviderScope }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </section>
+    </SettingsPanel>
   );
 }

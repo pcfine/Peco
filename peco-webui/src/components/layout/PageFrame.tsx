@@ -26,7 +26,7 @@ export function PageFrame({
 }: PageFrameProps) {
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 @min-[900px]/shell:px-6">
+      <header className="flex h-topbar shrink-0 items-center gap-2 border-b border-line px-4 @min-[900px]/shell:px-6">
         <h1 className="min-w-0 truncate text-xl font-semibold text-ink">
           {title}
         </h1>
