@@ -335,11 +335,10 @@ describe("Peco 主区", () => {
     const chatColumn = await screen.findByTestId("peco-chat-column");
     expect(screen.queryByTestId("space-chat-shell")).toBeNull();
     expect(mocks.ensure).not.toHaveBeenCalled();
-    const notice = await within(chatColumn).findByText("离开再进入会自动打开");
-    expect(notice).toHaveAttribute(
-      "title",
-      "Peco 空间还没打开，离开再进入本页会自动打开。",
-    );
+    // 进入即自动打开，不需要解释：行内不摆文字 chip。
+    expect(
+      chatColumn.querySelector('[data-slot="space-open-notice"]'),
+    ).toBeNull();
 
     // 打开走 `POST /open`（按 ws_id），不是 `POST /api/spaces`（新建/按目录打开）。
     await waitFor(() =>
@@ -362,22 +361,21 @@ describe("Peco 主区", () => {
     ).toHaveLength(0);
   });
 
-  it("Peco 空间没开：打开状态只在标题旁，正文不重复同一句", async () => {
+  it("Peco 空间没开：状态符号之外不摆任何打开说明，正文只说缺什么", async () => {
     mocks.spaceStatus.value = "closed";
     renderPeco();
 
     const chatColumn = await screen.findByTestId("peco-chat-column");
     const header = chatColumn.querySelector("header") as HTMLElement;
-    expect(
-      await within(header).findByText("离开再进入会自动打开"),
-    ).toBeInTheDocument();
+    expect(header.querySelector('[data-slot="space-open-notice"]')).toBeNull();
+    expect(within(header).queryByTitle(/自动打开/)).toBeNull();
 
     // 同一状态只说一遍：正文只留一句「这一列缺什么」。
     const body = header.nextElementSibling as HTMLElement;
     expect(body.querySelector('[data-slot="space-open-notice"]')).toBeNull();
     expect(within(body).queryByText(/还没打开/)).toBeNull();
     expect(
-      within(body).getByText("这一列现在没有会话可用。"),
+      await within(body).findByText("这一列现在没有会话可用。"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("space-chat-shell")).toBeNull();
   });
@@ -396,8 +394,8 @@ describe("Peco 主区", () => {
     });
 
     expect(
-      within(chatColumn).getByText("离开再进入会自动打开"),
-    ).toBeInTheDocument();
+      within(chatColumn).queryByTitle(/自动打开/),
+    ).toBeNull();
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(screen.queryAllByRole("button", { name: /打开/ })).toHaveLength(0);
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);

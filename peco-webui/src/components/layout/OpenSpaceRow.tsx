@@ -12,7 +12,7 @@ import type { Space } from "@/types/daemon";
 
 interface OpenSpaceRowProps {
   space: Space;
-  /** 收起态（rail 64）只留名字首字：文字没了，`title` 与可见文本等价。 */
+  /** 收起态（rail 64）只留名字首字：文字没了才给 `title`；展开态名字可见，不摆同名提示。 */
   collapsed?: boolean;
   /** 当前路由是否停在这个空间上：决定边框，不决定圆点。 */
   active: boolean;
@@ -61,7 +61,7 @@ export function OpenSpaceRow({
         onClick={onSelect}
         aria-current={active ? "true" : undefined}
         aria-label={label}
-        title={inflight > 0 ? label : name}
+        title={collapsed ? (inflight > 0 ? label : name) : undefined}
         data-ws-id={space.ws_id}
         data-space-row=""
         className={cn(

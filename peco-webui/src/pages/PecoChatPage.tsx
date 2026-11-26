@@ -170,10 +170,8 @@ function PecoWorkspace({ peco }: { peco: PecoIdentity }) {
 
   // 清单重取失败时 TanStack 保留 data，故以 `status` 为准。
   const blocked = spaceOpen ? null : spacesBlocked(space, spaces);
-  const openNotice = openNoticeOf(autoOpen, {
-    text: "离开再进入会自动打开",
-    title: "Peco 空间还没打开，离开再进入本页会自动打开。",
-  });
+  // 进入即自动打开，行为本身不需要解释：未打开时连悬停说明也不摆。
+  const openNotice = openNoticeOf(autoOpen);
 
   // 对话是否在跑由聊天壳按 wsId 上报到活动 store，与空间页同一份事实。
   const streaming = useSpaceStreaming(peco.ws_id);

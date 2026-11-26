@@ -37,11 +37,14 @@ export function SpaceStatusMark({
   group,
   recent = false,
   inflight = 0,
+  hint,
 }: {
   group: SpaceGroup;
   recent?: boolean;
   /** 在飞任务数（含外来）；0 不显示。 */
   inflight?: number;
+  /** 未打开时的出路说明（如「发消息会自动打开」），只进悬停说明，不占行内文字。 */
+  hint?: string;
 }) {
   if (group === "running") {
     if (inflight > 0) {
@@ -73,11 +76,12 @@ export function SpaceStatusMark({
     );
   }
   const mark = MARKS[group];
+  const label = hint ? `${mark.label} · ${hint}` : mark.label;
   return (
     <span
       role="img"
-      aria-label={mark.label}
-      title={mark.label}
+      aria-label={label}
+      title={label}
       className={`w-4 shrink-0 text-center text-xs ${mark.className}`}
     >
       {mark.glyph}

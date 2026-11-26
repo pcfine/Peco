@@ -323,6 +323,28 @@ describe("左栏打开集", () => {
     expect(screen.getByText("空")).toBeInTheDocument();
   });
 
+  it("展开态名字可见：空间行与 Peco 行不带同名 title", async () => {
+    useOpenSpacesStore.setState({
+      openIds: ["ws_a", "ws_c"],
+      activeWsId: "ws_a",
+      seeded: true,
+    });
+    renderRail();
+
+    const row = await screen.findByRole("button", {
+      name: "空间 A（团队 research）",
+    });
+    expect(row).not.toHaveAttribute("title");
+    // 在飞行也一样：数量有徽章与 ◉ 的说明，不再整行复述一遍。
+    const busy = screen.getByRole("button", {
+      name: "空间 C（团队 research） · 2 个任务在飞",
+    });
+    expect(busy).not.toHaveAttribute("title");
+    expect(screen.getByRole("button", { name: "Peco" })).not.toHaveAttribute(
+      "title",
+    );
+  });
+
   it("蓝点只点最近打开的那一行，其余空间留同宽空槽", async () => {
     useOpenSpacesStore.setState({
       openIds: ["ws_a", "ws_b"],

@@ -200,16 +200,10 @@ export function ScheduleRow({
     <li className="border-b border-line">
       <div className="flex min-w-0 flex-col gap-1 py-2 @min-[900px]/work:flex-row @min-[900px]/work:items-center @min-[900px]/work:gap-3">
         <div className="flex min-w-0 flex-col @min-[900px]/work:w-56 @min-[900px]/work:shrink-0">
-          <span
-            className="min-w-0 truncate text-sm font-medium text-ink"
-            title={schedule.name}
-          >
+          <span className="min-w-0 truncate text-sm font-medium text-ink">
             {schedule.name}
           </span>
-          <span
-            className="min-w-0 truncate text-caption text-ink-muted"
-            title={target}
-          >
+          <span className="min-w-0 truncate text-caption text-ink-muted">
             {target}
           </span>
         </div>

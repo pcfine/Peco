@@ -123,7 +123,6 @@ function AgentCard({ agent, onOpen, onDelete }: AgentCardProps) {
                 ? "mt-0.5 truncate text-2xs text-ink-faint"
                 : "mt-0.5 truncate font-mono text-2xs text-ink-faint"
             }
-            title={secondary || undefined}
           >
             {secondary || "\u00a0"}
           </p>

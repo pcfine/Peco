@@ -16,11 +16,6 @@ export type SpaceOpenNoticeProps =
       phase: Extract<SpaceOpenNoticePhase, "failed">;
       error: unknown;
       onRetry: () => void;
-    }
-  | {
-      phase: Extract<SpaceOpenNoticePhase, "not_open">;
-      text: string;
-      title: string;
     };
 
 export function SpaceOpenNotice(props: SpaceOpenNoticeProps) {
@@ -36,18 +31,6 @@ export function SpaceOpenNotice(props: SpaceOpenNoticeProps) {
           className="size-3 shrink-0 motion-safe:animate-spin"
         />
         <span className="truncate">正在打开空间…</span>
-      </p>
-    );
-  }
-
-  if (props.phase === "not_open") {
-    return (
-      <p
-        data-slot="space-open-notice"
-        title={props.title}
-        className={`${CHIP_WIDTH} shrink-0 truncate text-caption font-medium text-ink-muted`}
-      >
-        {props.text}
       </p>
     );
   }
@@ -76,13 +59,16 @@ export function SpaceOpenNotice(props: SpaceOpenNoticeProps) {
   );
 }
 
-/** `not_open` 的文案由调用方给：空间页与 Peco 页的出路不同。 */
+/**
+ * 只有 opening/failed 摆行内 chip：`not_open` 是常驻状态，状态符号已经说了话，
+ * 出路说明由调用方挂到符号的悬停说明上（`statusHint`），不再占一行文字。
+ */
 export function openNoticeOf(
   state: Pick<OpenSpaceOnEnterState, "phase" | "error" | "retry">,
-  notOpen: { text: string; title: string },
 ): ReactNode {
   switch (state.phase) {
     case "open":
+    case "not_open":
       return null;
     case "opening":
       return <SpaceOpenNotice phase="opening" />;
@@ -94,7 +80,5 @@ export function openNoticeOf(
           onRetry={state.retry}
         />
       );
-    case "not_open":
-      return <SpaceOpenNotice phase="not_open" {...notOpen} />;
   }
 }

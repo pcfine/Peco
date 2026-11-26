@@ -302,7 +302,7 @@ function MemoryDocumentBody({ wsId, docId }: { wsId: string; docId: string }) {
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption font-medium text-ink-faint">
         <CategoryChip category={doc.category} />
         {time && <span className="shrink-0 tabular-nums">{time}</span>}
-        <span className="min-w-0 flex-1 truncate font-mono" title={doc.source}>
+        <span className="min-w-0 flex-1 truncate font-mono">
           来源 {doc.source}
         </span>
       </div>

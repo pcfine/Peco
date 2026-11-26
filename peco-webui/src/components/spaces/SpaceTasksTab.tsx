@@ -113,10 +113,7 @@ export function SpaceTasksTab({
                     />
                   )}
                 </span>
-                <span
-                  className="w-36 shrink-0 truncate text-sm text-ink"
-                  title={`${teamLabel(task)}：${task.agent_name}`}
-                >
+                <span className="w-36 shrink-0 truncate text-sm text-ink">
                   {teamLabel(task)}：{task.agent_name}
                 </span>
                 <span className="hidden w-32 shrink-0 truncate font-mono text-2xs text-ink-faint @min-[840px]/panel:block">

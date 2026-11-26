@@ -49,8 +49,10 @@ interface SpaceChatHeaderProps {
    * 又不该挤进标题（不改变文案，也不改变可访问名）。
    */
   titleHint?: string;
-  /** 打开状态 chip，挂在右侧组里吃掉 `ml-auto` 的富余：进出既不挪同行元素，也不改行高。 */
+  /** 打开状态 chip（只在 opening/failed 出现），挂在右侧组里吃掉 `ml-auto` 的富余。 */
   titleNotice?: ReactNode;
+  /** 未打开时的出路说明，挂到状态符号的悬停说明上，不占行内文字。 */
+  statusHint?: string;
 }
 
 export function SpaceChatHeader({
@@ -66,6 +68,7 @@ export function SpaceChatHeader({
   title,
   titleHint,
   titleNotice,
+  statusHint,
 }: SpaceChatHeaderProps) {
   return (
     <header className="flex h-11 shrink-0 items-center border-b border-line px-4">
@@ -78,7 +81,7 @@ export function SpaceChatHeader({
         />
       </div>
       <div className={`${CHAT_MEASURE} flex min-w-0 items-center gap-2`}>
-        <SpaceStatusMark group={spaceGroupOf(space)} />
+        <SpaceStatusMark group={spaceGroupOf(space)} hint={statusHint} />
         <h1
           className="min-w-0 truncate text-xl font-semibold text-ink"
           title={titleHint}

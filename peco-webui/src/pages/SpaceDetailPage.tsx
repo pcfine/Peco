@@ -133,19 +133,15 @@ export function SpaceDetailPage() {
     );
   }
 
-  // 两个页面的出路不同：回收站的空间发消息会 409 `space_trashed`，这一页说「恢复后」。
-  const openNotice = openNoticeOf(
-    autoOpen,
-    space.data.state === "trashed"
-      ? {
-          text: "恢复后才能打开",
-          title: "这个空间在回收站里，恢复后才能打开。",
-        }
-      : {
-          text: "发消息会自动打开",
-          title: "空间还没打开，发消息会自动打开。",
-        },
-  );
+  const openNotice = openNoticeOf(autoOpen);
+  // 未打开是常驻状态：出路只进状态符号的悬停说明。回收站的空间发消息会 409
+  // `space_trashed`，这一页说「恢复后」。
+  const statusHint =
+    autoOpen.phase === "not_open"
+      ? space.data.state === "trashed"
+        ? "恢复后才能打开"
+        : "发消息会自动打开"
+      : undefined;
 
   return (
     <div className="flex h-full min-h-0">
@@ -161,6 +157,7 @@ export function SpaceDetailPage() {
         <SpaceChatHeader
           space={space.data}
           titleNotice={openNotice}
+          statusHint={statusHint}
           panelCollapsed={panel.collapsed}
           onExpandPanel={togglePanel}
           onCollapseChat={toggleChat}

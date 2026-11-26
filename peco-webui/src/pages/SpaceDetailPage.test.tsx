@@ -1018,13 +1018,13 @@ describe("空间聊天页", () => {
     await waitFor(() =>
       expect(mocks.getSpace.mock.calls.length).toBeGreaterThan(fetchesBefore),
     );
-    const notice = await screen.findByText("发消息会自动打开");
-    expect(notice).toHaveAttribute("title", "空间还没打开，发消息会自动打开。");
+    // 出路只进状态符号的悬停说明，行内不摆文字 chip。
+    await screen.findByTitle(/发消息会自动打开/);
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
   });
 
-  it("打开成功后实例又没了：不补第二次打开，只留一句静态说明", async () => {
+  it("打开成功后实例又没了：不补第二次打开，出路留在状态符号的说明里", async () => {
     // 两次请求之间实例没了：成功回执之后重取回来仍是「未打开」。
     mocks.openSpace.mockImplementationOnce(async (wsId: string) =>
       mocks.spaceView(wsId, { status: "open" }),
@@ -1036,8 +1036,7 @@ describe("空间聊天页", () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["space", "ws_dormant"] });
     });
-    const notice = await screen.findByText("发消息会自动打开");
-    expect(notice).toHaveAttribute("title", "空间还没打开，发消息会自动打开。");
+    await screen.findByTitle(/发消息会自动打开/);
     expect(screen.queryByText("正在打开空间…")).toBeNull();
     expect(mocks.openSpace).toHaveBeenCalledTimes(1);
   });
@@ -1049,11 +1048,7 @@ describe("空间聊天页", () => {
     );
     renderDetail("/spaces/ws_trashed");
 
-    const notice = await screen.findByText("恢复后才能打开");
-    expect(notice).toHaveAttribute(
-      "title",
-      "这个空间在回收站里，恢复后才能打开。",
-    );
+    await screen.findByTitle(/恢复后才能打开/);
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });

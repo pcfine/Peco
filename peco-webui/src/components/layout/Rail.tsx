@@ -197,7 +197,7 @@ export function Rail({
               onClick={openPeco}
               aria-current={routeWsId === peco.ws_id ? "true" : undefined}
               aria-label="Peco"
-              title="Peco"
+              title={collapsed ? "Peco" : undefined}
               data-space-row=""
               className={cn(
                 "flex h-8 w-full items-center rounded-lg border font-normal transition-colors",

@@ -1651,7 +1651,6 @@ export function ChatView({
                 <div
                   key={u.key}
                   data-slot="upload-progress"
-                  title={`正在上传：${u.name}`}
                   className="relative flex items-center gap-1.5 overflow-hidden rounded-md border border-dashed bg-muted/40 py-1.5 pr-2 pl-2 text-xs"
                 >
                   <Loader2

@@ -385,7 +385,7 @@ export function SkillFileTree({
                             if (binary) return;
                             onOpenFile(file);
                           }}
-                          title={binary ? "二进制文件，不可预览" : file.path}
+                          title={binary ? "二进制文件，不可预览" : undefined}
                           className={cn(
                             "mx-2 flex items-center gap-1.5 rounded-md px-2 text-xs transition-colors",
                             "text-ink-muted outline-hidden focus-visible:ring-2 focus-visible:ring-ring/60",
