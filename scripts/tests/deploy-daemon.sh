@@ -32,6 +32,16 @@ UNIT=""
 
 cleanup_sandbox() {
   if [[ -n "$SANDBOX" && -d "$SANDBOX" ]]; then
+    # systemctl shim 会真的从 $BIN 起一个进程（供 /proc/<pid>/exe 校验），收掉它。
+    local pid exe
+    pid="$(cat "$SANDBOX/systemd/mainpid" 2>/dev/null || true)"
+    if [[ -n "$pid" && "$pid" != "0" ]]; then
+      exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+      exe="${exe% (deleted)}"
+      if [[ "$exe" == "$FAKE_HOME/.local/bin/peco-daemon" ]]; then
+        kill "$pid" 2>/dev/null
+      fi
+    fi
     rm -rf "$SANDBOX"
   fi
   SANDBOX=""
@@ -57,6 +67,7 @@ check_not_contains() {
 }
 check_file()    { [[ -e "$1" ]] || ok "$2 (missing $1)"; }
 check_no_file() { [[ ! -e "$1" ]] || ok "$2 (still there: $1)"; }
+check_matches() { [[ "$2" =~ $1 ]] || ok "$3 (pattern [$1] does not match [$2])"; }
 
 # ── 沙箱 ──────────────────────────────────────────────────────────────────
 init_shims() {
@@ -73,6 +84,19 @@ has_value=0
 for a in "${args[@]:1}"; do
   [[ "$a" == "--value" ]] && has_value=1
 done
+# 只杀「确实是从 $BIN 起来的」那个 pid：mainpid 文件在测试里会被写成 4242 之类的
+# 假值，kill 0 会 SIGTERM 整个进程组（把这个测试跑挂）。
+kill_daemon() {
+  local pid bin exe
+  pid="$(cat "$state/mainpid" 2>/dev/null || true)"
+  bin="${PECO_DAEMON_BIN:-$HOME/.local/bin/peco-daemon}"
+  [[ -n "$pid" && "$pid" != "0" ]] || return 0
+  exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+  exe="${exe% (deleted)}"
+  [[ "$exe" == "$bin" ]] || return 0
+  kill "$pid" 2>/dev/null || true
+}
+
 case "$verb" in
   is-active)
     if [[ "$(cat "$state/active" 2>/dev/null)" == "active" ]]; then
@@ -92,6 +116,7 @@ case "$verb" in
       "$(cat "$state/mainpid")" "$(cat "$state/active")"
     exit 0 ;;
   disable|stop)
+    kill_daemon
     echo inactive >"$state/active"
     echo 0 >"$state/mainpid"
     exit 0 ;;
@@ -100,7 +125,35 @@ case "$verb" in
   start|restart)
     echo enabled >"$state/enabled"
     echo active >"$state/active"
-    echo 4242 >"$state/mainpid"
+    bin="${PECO_DAEMON_BIN:-$HOME/.local/bin/peco-daemon}"
+    kill_daemon
+    # 「起来了但探针不通」：用例先插旗，这一次 restart 消费掉它，之后的 restart
+    # （回滚换回旧二进制）恢复健康 —— 与真实情况同形。
+    if [[ -e "$state/unhealthy-next-start" ]]; then
+      rm -f "$state/unhealthy-next-start"
+      : >"$state/unhealthy"
+    else
+      rm -f "$state/unhealthy"
+    fi
+    # 「装进去的不是新二进制」：让 $BIN 与服务要跑的 release 产物不一致。
+    if [[ -e "$state/corrupt-binary" && -f "$bin" ]]; then
+      printf 'x' >>"$bin"
+      rm -f "$state/corrupt-binary"
+    fi
+    if [[ -x "$bin" ]]; then
+      # 真 ELF 从 $BIN 起：/proc/<MainPID>/exe 才会指向 $BIN。
+      "$bin" 300 >/dev/null 2>&1 &
+      echo $! >"$state/mainpid"
+    else
+      echo 4242 >"$state/mainpid"
+    fi
+    # 「md5 对、inode 错」：进程已从旧 inode 起来，$BIN 随即被同内容的新文件替换。
+    # 这正是「服务 active + 探针通 + md5 相同，但新代码一行没生效」的假绿灯。
+    if [[ -e "$state/stale-exe" && -f "$bin" ]]; then
+      cp "$bin" "$bin.replaced"
+      mv "$bin.replaced" "$bin"
+      rm -f "$state/stale-exe"
+    fi
     exit 0 ;;
   status)
     echo "fake systemctl status"; exit 0 ;;
@@ -134,6 +187,8 @@ SHIM
 set -uo pipefail
 state="${FAKE_STATE:?}"
 [[ "$(cat "$state/active" 2>/dev/null)" == "active" ]] || exit 7
+# 服务起来了但接口不通：新二进制最可能的失败形态，wait_healthy 必须在此失败。
+if [[ -e "$state/unhealthy" ]]; then exit 7; fi
 home=""
 if [[ -f "${FAKE_UNIT:?}" ]]; then
   home="$(sed -nE 's/^Environment="PECO_HOME=(.*)"$/\1/p' "$FAKE_UNIT" | tail -n 1)"
@@ -152,10 +207,29 @@ SHIM
 #!/usr/bin/env bash
 set -uo pipefail
 mkdir -p "${FAKE_REPO:?}/target/release"
-printf '#!/bin/sh\nexit 0\n' >"$FAKE_REPO/target/release/peco-daemon"
+# 必须是真 ELF：脚本的 /proc/<pid>/exe 指向解释器，verify_running_binary 就没法
+# 用「exe == $BIN」证明「跑的是装进去的那个文件」。
+cp /bin/sleep "$FAKE_REPO/target/release/peco-daemon"
 chmod +x "$FAKE_REPO/target/release/peco-daemon"
 : >"${FAKE_STATE:?}/cargo-ran"
 exit 0
+SHIM
+
+  # 写 $BIN 失败一次后自动放行：回滚/恢复要能把旧二进制装回去，故旗标用完即焚。
+  cat >"$SHIM_DIR/install" <<'SHIM'
+#!/usr/bin/env bash
+set -uo pipefail
+state="${FAKE_STATE:?}"
+dest="${*: -1}"
+bin="${PECO_DAEMON_BIN:-$HOME/.local/bin/peco-daemon}"
+if [[ -e "$state/fail-binary-install" && "$dest" == "$bin" ]]; then
+  rm -f "$state/fail-binary-install"
+  # 真失败可能已经写了半截；留点垃圾才能验证「恢复」真的重写了 $BIN。
+  printf 'half-written\n' >"$dest"
+  printf 'install: simulated failure writing %s\n' "$dest" >&2
+  exit 1
+fi
+exec /usr/bin/install "$@"
 SHIM
 
   cat >"$SHIM_DIR/npm" <<'SHIM'
@@ -504,6 +578,215 @@ install_admits_the_port_before_touching_the_binary() {
   check_no_file "$SANDBOX/systemd/cargo-ran" "准入应在构建之前"
 }
 
+# B6：换二进制前先备份；装完自证「跑的就是刚装进去的那个文件」，不成立就回滚。
+binary_backup_and_rollback() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" out rc first_md5
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  check_eq "" "$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' 2>/dev/null)" \
+    "首次 install 没有旧二进制，不该产生备份"
+  first_md5="$(md5sum "$bin" | awk '{ print $1 }')"
+
+  # 第二次 install：让 restart 之后的 $BIN 与 release 产物不一致 ——
+  # 服务 active、探针也通，唯独跑的不是新代码，正是要拦的假绿灯。
+  : >"$SANDBOX/systemd/corrupt-binary"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "跑的不是新二进制时必须失败：$out"
+  check_contains "已回滚" "$out" "报错必须写清已回滚"
+  check_eq "$first_md5" "$(md5sum "$bin" | awk '{ print $1 }')" \
+    "回滚后 BIN 必须等于上一份能跑的二进制"
+  check_eq "active" "$(cat "$SANDBOX/systemd/active")" "回滚后服务应重新起来"
+  check_eq "1" "$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' | wc -l)" \
+    "第二次 install 应留下一份备份"
+}
+
+# B6：首次安装没有备份可回滚时，报错要说清这一点，不能假装回滚过。
+first_install_without_backup_says_so() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" out rc
+  : >"$SANDBOX/systemd/corrupt-binary"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "跑的不是新二进制时必须失败：$out"
+  check_contains "没有备份可回滚" "$out" "首次安装应明说没有回滚点"
+  check_not_contains "已回滚" "$out" "没有备份时不得声称已回滚"
+  check_eq "" "$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' 2>/dev/null)" \
+    "首次安装不该凭空造出备份"
+}
+
+# B6：备份只留最新 N 份；0 份（等于不留回滚点）在停服之前就被拒。
+backup_retention_keeps_latest_n() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" dir out rc i legacy
+  dir="$(dirname "$bin")"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+
+  # 真机上遗留的点号命名备份：只认 bak-<ts> 时它既不参与淘汰也不被 --purge-bin 删，
+  # 永远躺在盘上。
+  legacy="$dir/peco-daemon.bak.20261118-221147"
+  cp /bin/true "$legacy"
+  touch -d '2 days ago' "$legacy"
+
+  for i in 1 2 3 4; do
+    out="$(run_script PECO_DAEMON_KEEP_BACKUPS=2 -- install --no-build 2>&1)"
+    rc=$?
+    check_eq 0 "$rc" "第 $i 次重装应成功：$out"
+  done
+  check_eq "2" "$(find "$dir" -name 'peco-daemon.bak*' | wc -l)" \
+    "只应保留最新 2 份备份（点号命名的旧备份占同一个名额）"
+  check_no_file "$legacy" "点号命名的旧备份必须参与淘汰"
+
+  out="$(run_script PECO_DAEMON_KEEP_BACKUPS=0 -- install --no-build 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "0 份备份必须被拒绝：$out"
+  check_contains "PECO_DAEMON_KEEP_BACKUPS" "$out" "报错应指向那个变量"
+  check_eq "active" "$(cat "$SANDBOX/systemd/active")" \
+    "拒绝要发生在停服之前（服务不能被留在停着的状态）"
+}
+
+# B6：新二进制起来了但探针不通（最可能的失败形态）也必须回滚 —— 否则服务停在
+# 停止态、旧二进制躺在备份里没人收拾。
+unhealthy_new_binary_rolls_back() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" out rc first_md5 backup
+  local src="$FAKE_REPO/target/release/peco-daemon"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  first_md5="$(md5sum "$bin" | awk '{ print $1 }')"
+
+  # 换一份不同的 release 产物：回滚后 $BIN 的 md5 才能证明换回了旧的那一份。
+  cp /bin/cat "$src"
+  chmod +x "$src"
+  : >"$SANDBOX/systemd/unhealthy-next-start"
+  out="$(run_script -- install --no-build 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "新二进制不健康时必须失败：$out"
+  check_contains "新二进制没起来" "$out" "报错必须写清根因"
+  check_contains "已回滚到" "$out" "报错必须写清已回滚"
+  backup="$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' | sort | tail -n 1)"
+  check_contains "$backup" "$out" "报错必须给出回滚用的备份路径"
+  check_eq "$first_md5" "$(md5sum "$bin" | awk '{ print $1 }')" \
+    "回滚后 BIN 必须等于上一份能跑的二进制"
+  check_eq "active" "$(cat "$SANDBOX/systemd/active")" "回滚后服务应重新起来"
+  check_eq "1" "$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' | wc -l)" \
+    "应留下一份备份"
+}
+
+# B6：install 在停服之后失败，$BIN 可能已被半写 —— 必须用本次备份装回旧二进制
+# 并重启，别把人留在停机现场。
+failed_install_restores_previous_binary() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" out rc first_md5 backup
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  first_md5="$(md5sum "$bin" | awk '{ print $1 }')"
+
+  : >"$SANDBOX/systemd/fail-binary-install"
+  out="$(run_script -- install --no-build 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "安装失败时必须失败：$out"
+  check_contains "安装失败" "$out" "报错必须写清安装失败"
+  check_contains "已恢复旧二进制并重启" "$out" "报错必须写清已恢复并重启"
+  backup="$(find "$(dirname "$bin")" -name 'peco-daemon.bak-*' | sort | tail -n 1)"
+  check_contains "$backup" "$out" "报错必须给出用于恢复的备份路径"
+  check_eq "$first_md5" "$(md5sum "$bin" | awk '{ print $1 }')" \
+    "BIN 必须被恢复成旧二进制（不是半写的残骸）"
+  check_eq "active" "$(cat "$SANDBOX/systemd/active")" "恢复后服务必须重新起来"
+}
+
+# R1：新旧与保留只认 mtime。真机上历史备份名（bak-deploy-<ts>）按字母序恒排最后，
+# 于是刚建的备份被当成最旧淘汰、回滚装回隔夜二进制 —— 这条用例钉的就是它。
+backup_order_ignores_legacy_names() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" dir out rc first_md5 legacy remaining
+  dir="$(dirname "$bin")"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  first_md5="$(md5sum "$bin" | awk '{ print $1 }')"
+
+  # 名字带 deploy- 前缀、mtime 却更旧（当年 cp -p 把源文件的 mtime 一起备份了）。
+  legacy="$dir/peco-daemon.bak-deploy-20261125-164542"
+  cp /bin/true "$legacy"
+  touch -d '2 days ago' "$legacy"
+
+  # 换一份内容不同的产物 + 让自证失败 → 必须回滚到「本次刚建的备份」。
+  cp /bin/cat "$FAKE_REPO/target/release/peco-daemon"
+  chmod +x "$FAKE_REPO/target/release/peco-daemon"
+  : >"$SANDBOX/systemd/corrupt-binary"
+  out="$(run_script PECO_DAEMON_KEEP_BACKUPS=1 -- install --no-build 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "自证失败时必须失败：$out"
+  check_contains "已回滚" "$out" "必须写清已回滚"
+  check_eq "$first_md5" "$(md5sum "$bin" | awk '{ print $1 }')" \
+    "回滚必须装回本次刚建的备份，而不是名字排序最后的 bak-deploy"
+  check_no_file "$legacy" "更旧的历史备份应先被淘汰"
+  remaining="$(find "$dir" -name 'peco-daemon.bak-*' -printf '%f\n')"
+  check_matches '^peco-daemon\.bak-[0-9]{14}(-[0-9]+)?$' "$remaining" \
+    "保留的必须是本次新建的备份（$remaining）"
+}
+
+# R3：md5 相同、服务也 active、探针也通，但进程跑的是被替换掉的旧 inode。
+# 旧实现比路径字符串（剥掉 " (deleted)" 后两侧都等于 $BIN）会放过这个假绿灯。
+verify_rejects_a_replaced_inode() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" out rc first_md5
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  first_md5="$(md5sum "$bin" | awk '{ print $1 }')"
+
+  : >"$SANDBOX/systemd/stale-exe"
+  out="$(run_script -- install --no-build 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "进程跑的是旧 inode 时必须判红：$out"
+  check_contains "已回滚" "$out" "必须写清已回滚"
+  check_contains "inode" "$out" "报错应指出 inode 不一致"
+  check_eq "$first_md5" "$(md5sum "$bin" | awk '{ print $1 }')" \
+    "回滚后 BIN 必须是上一份能跑的二进制"
+  check_eq "active" "$(cat "$SANDBOX/systemd/active")" "回滚后服务应重新起来"
+}
+
+# R5：--purge-bin 只删主文件等于把几百 MB 备份留在盘上；删之前必须先打印清单与体积。
+uninstall_purge_bin_removes_backups() {
+  dist_fixture "$FAKE_REPO/peco-webui/dist"
+  local bin="$FAKE_HOME/.local/bin/peco-daemon" dir out rc legacy legacy_dot neighbor
+  dir="$(dirname "$bin")"
+  out="$(run_script -- install 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "首次 install 应成功：$out"
+  out="$(run_script -- install --no-build 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "第二次 install 应成功：$out"
+  check_eq "1" "$(find "$dir" -name 'peco-daemon.bak-*' | wc -l)" "第二次 install 应留下 1 份备份"
+
+  legacy="$dir/peco-daemon.bak-deploy-20261125-164542"
+  cp /bin/true "$legacy"
+  legacy_dot="$dir/peco-daemon.bak.20261118-221147"
+  cp /bin/true "$legacy_dot"
+  neighbor="$dir/peco-daemon.bak.not-a-backup"
+  : >"$neighbor"
+
+  out="$(run_script -- uninstall --purge-bin 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "uninstall --purge-bin 应成功：$out"
+  check_no_file "$bin" "主二进制应被删掉"
+  check_no_file "$legacy" "历史命名的备份也应被删掉"
+  check_contains "$legacy" "$out" "删之前应打印备份清单（含具体路径）"
+  check_no_file "$legacy_dot" "点号命名的备份也应被删掉"
+  check_contains "$legacy_dot" "$out" "清单里应包含点号命名的备份"
+  check_contains "binary backup(s)" "$out" "应打印备份份数"
+  check_contains "total:" "$out" "应打印总体积"
+  check_file "$neighbor" "命名不匹配 pattern 的文件不该被顺手删掉"
+}
+
 write_ss() {
   {
     printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n'
@@ -567,6 +850,14 @@ ALL_TESTS=(
   status_fails_on_pid_disagreement
   unit_mode_is_fixed_and_uninstall_cleans_leftovers
   install_admits_the_port_before_touching_the_binary
+  binary_backup_and_rollback
+  first_install_without_backup_says_so
+  backup_retention_keeps_latest_n
+  unhealthy_new_binary_rolls_back
+  failed_install_restores_previous_binary
+  backup_order_ignores_legacy_names
+  verify_rejects_a_replaced_inode
+  uninstall_purge_bin_removes_backups
 )
 
 for test_name in "${ALL_TESTS[@]}"; do

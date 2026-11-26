@@ -9,6 +9,8 @@
 #   bash scripts/deploy-daemon.sh restart
 #   bash scripts/deploy-daemon.sh refresh-env
 #   bash scripts/deploy-daemon.sh uninstall [--purge-bin] [--purge-data]
+#                                           --purge-bin 连带删掉 $BIN.bak-* / $BIN.bak.<ts> 备份
+#                                                       （先打印清单与体积）
 #
 # 全部路径都是「环境变量覆盖 + 默认值」，仓库里不存任何绝对家目录常量：
 #   PECO_DAEMON_HOME       数据根（默认 $HOME/<HOME_DIR_NAME>，目录名从源码常量解析）
@@ -23,6 +25,7 @@
 #   PECO_DAEMON_WORKDIR    工作目录（默认 $REPO_DIR）
 #   PECO_DAEMON_SERVICE    unit 名（默认 peco-daemon）
 #   PECO_DAEMON_SKIP_BUILD 1 = 跳过构建
+#   PECO_DAEMON_KEEP_BACKUPS  备份份数（默认 3，至少 1；按 mtime 保留最新 N 份，回滚要靠它）
 #   PECO_DAEMON_ALLOW_PUBLIC 1 = 允许非 loopback 监听（默认拒绝，需要时自己承担风险）
 #   PECO_DAEMON_CONFIRM_PURGE 1 = 允许 uninstall --purge-data
 #
@@ -538,8 +541,9 @@ render_unit() {
 }
 
 # ── 健康等待与绑定校验（install / refresh-env / restart 共用） ─────────────
+# $1 = 1：失败返回 1，由调用方决定后续动作（回滚要用），而不是直接 die。
 wait_healthy() {
-  local deadline=$((SECONDS + 30))
+  local soft="${1:-0}" deadline=$((SECONDS + 30))
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if probe_curl "$PROBE_URL" >/dev/null 2>&1; then
       log_info "daemon answers $PROBE_URL"
@@ -549,6 +553,10 @@ wait_healthy() {
   done
   systemctl --user status --no-pager "$SERVICE" || true
   journalctl --user -u "$SERVICE" -n 50 --no-pager || true
+  if [[ "$soft" == "1" ]]; then
+    log_error "daemon did not become healthy in 30s"
+    return 1
+  fi
   die "daemon did not become healthy in 30s"
 }
 
@@ -779,21 +787,152 @@ build_all() {
   fi
 }
 
+md5_of() { md5sum -- "$1" 2>/dev/null | awk '{ print $1 }'; }
+
+# 「跑的是不是这个文件」只认 inode：/proc/<pid>/exe 是符号链接，路径字符串比不出
+# 身份 —— 旧 inode 被替换后尾巴带 " (deleted)"，剥掉后缀就把「旧二进制」洗成了
+# 「当前文件」；符号链接还会让两侧形态不同。设备号 + inode 号才是同一个文件。
+inode_of() { stat -Lc '%d:%i' -- "$1" 2>/dev/null || true; }
+
+# 至少 1 份：0 份等于「不留回滚点」，而回滚是 install 对外的承诺。
+require_keep_backups() {
+  local keep="${PECO_DAEMON_KEEP_BACKUPS:-3}"
+  [[ "$keep" =~ ^[1-9][0-9]*$ ]] \
+    || die "PECO_DAEMON_KEEP_BACKUPS must be an integer >= 1: $keep"
+}
+
+# 「哪份更新」「留哪几份」只认一个口径：mtime 升序。文件名里的时间戳靠不住 ——
+# 历史上用 `cp -p` 备份时 mtime 被一起复制（名字写 16:45、mtime 是凌晨），按名字
+# 排序会把刚建的那份当成最旧淘汰掉，回滚就装回隔夜二进制。备份一律用不带 -p 的
+# cp，于是备份的 mtime 就是备份时间，排序口径与创建顺序一致。
+# 命名有两种：本脚本写的 <base>.bak-<ts>，和机器上遗留的 <base>.bak.<ts>。只认前者时
+# 后者既不参与保留淘汰、也不被 --purge-bin 删掉，几百 MB 就那么躺在盘上；但点号后缀
+# 只收数字开头，同目录的 <base>.bak.notes 之类不该被顺手删。
+binary_backups_oldest_first() {
+  local dir base
+  dir="$(dirname "$BIN")"
+  base="$(basename "$BIN")"
+  find "$dir" -maxdepth 1 -type f \
+    \( -name "$base.bak-*" -o -name "$base.bak.[0-9]*" \) \
+    -printf '%T@ %p\n' 2>/dev/null \
+    | sort -n | cut -d' ' -f2-
+}
+
+# 只留最新 N 份 —— 每份是几百 MB，无限堆下去会把二进制所在的分区吃满。
+prune_binary_backups() {
+  local keep="$1" path
+  local -a backups=()
+  while IFS= read -r path; do backups+=("$path"); done < <(binary_backups_oldest_first)
+  local excess=$(( ${#backups[@]} - keep ))
+  local i
+  for (( i = 0; i < excess; i++ )); do
+    rm -f -- "${backups[$i]}"
+  done
+}
+
+# 结果放 BACKUP_PATH 而不靠 stdout：日志也走 stdout，混在一起就取不出路径。
+BACKUP_PATH=""
+backup_binary() {
+  local stamp backup n=1
+  BACKUP_PATH=""
+  [[ -f "$BIN" ]] || return 0
+  stamp="$(date +%Y%m%d%H%M%S)"
+  backup="$BIN.bak-$stamp"
+  # 同一秒内重跑 install 会撞名；加序号，别让新备份盖掉上一份真备份。
+  while [[ -e "$backup" ]]; do
+    backup="$BIN.bak-$stamp-$n"
+    n=$((n + 1))
+  done
+  # 不带 -p：备份的 mtime 必须是「备份时间」，否则按 mtime 排序就不等于创建顺序。
+  cp -- "$BIN" "$backup" || die "cannot back up $BIN -> $backup"
+  BACKUP_PATH="$backup"
+  log_info "previous binary backed up: $backup"
+}
+
+# 最新的一份备份 = 按 mtime 升序的最后一条。
+latest_binary_backup() {
+  local path last=""
+  while IFS= read -r path; do last="$path"; done < <(binary_backups_oldest_first)
+  printf '%s' "$last"
+}
+
+# 「服务 active + 探针通」不足以保证换二进制成功：内核可能还映射着被替换掉的旧
+# inode（exe 尾巴带 " (deleted)"），或者装进去的根本不是刚编出来的那个文件。
+# 这两种情况下所有健康检查都是绿的，而新代码一行都没生效 —— 必须拿 md5 与 inode 兜底。
+verify_running_binary() {
+  local want got pid exe_inode bin_inode
+  want="$(md5_of "$REPO_DIR/target/release/peco-daemon" || true)"
+  got="$(md5_of "$BIN" || true)"
+  pid="$(systemctl --user show -p MainPID --value "$SERVICE" 2>/dev/null || true)"
+  bin_inode="$(inode_of "$BIN")"
+  exe_inode=""
+  if [[ -n "$pid" && "$pid" != "0" ]]; then
+    exe_inode="$(inode_of "/proc/$pid/exe")"
+  fi
+  if [[ -n "$got" && "$got" == "$want" && -n "$bin_inode" && "$exe_inode" == "$bin_inode" ]]; then
+    log_info "running binary verified: $BIN (md5 $got, inode $bin_inode, MainPID $pid)"
+    return 0
+  fi
+  log_error "running binary is not the file just installed: MainPID ${pid:-?} runs inode ${exe_inode:-<unknown>}, $BIN is inode ${bin_inode:-<unreadable>}; md5(installed)=${got:-<unreadable>} md5(release)=${want:-<unreadable>}"
+  return 1
+}
+
+# 用 $1 那份备份把 $BIN 换回去并重启。备份由调用方选定：装坏新二进制时要的是
+# 最新备份，安装中途失败时要的是本次刚产出的那份。返回 0 才算「已回到能跑的旧版本」。
+rollback_binary() {
+  local backup="$1"
+  log_warn "rolling back: $BIN <- $backup"
+  systemctl --user stop "$SERVICE" 2>/dev/null || true
+  if ! install -Dm755 "$backup" "$BIN"; then
+    log_error "cannot restore $backup -> $BIN"
+    return 1
+  fi
+  if ! systemctl --user restart "$SERVICE"; then
+    log_error "systemctl restart $SERVICE failed during rollback"
+    return 1
+  fi
+  if ! wait_healthy 1; then
+    log_error "rolled back binary did not become healthy either"
+    return 1
+  fi
+  log_warn "rolled back to $backup (service healthy)"
+  return 0
+}
+
 install_binary() {
-  local src="$REPO_DIR/target/release/peco-daemon" err holder
+  local src="$REPO_DIR/target/release/peco-daemon" err holder keep
   [[ -f "$src" ]] || die "no release binary at $src"
   if systemctl --user is-active --quiet "$SERVICE"; then
     # 覆盖运行中的可执行文件会 ETXTBSY。
     systemctl --user stop "$SERVICE"
   fi
   mkdir -p "$(dirname "$BIN")"
+  # 备份先于覆盖：装坏了要能换回上一份能跑的二进制。
+  require_keep_backups
+  keep="${PECO_DAEMON_KEEP_BACKUPS:-3}"
+  backup_binary
   if ! err="$(install -Dm755 "$src" "$BIN" 2>&1)"; then
     log_error "cannot install $src -> $BIN: $err"
     holder="$(port_owner_pid "$(port_of "$BIND_ADDR")")"
     if [[ -n "$holder" ]]; then
-      die "a daemon still holds $BIND_ADDR (pid $holder): stop it first with 'kill -TERM $holder' or rerun with --takeover, then install again"
+      log_error "a daemon still holds $BIND_ADDR (pid $holder)"
     fi
-    die "a running peco-daemon may still hold $BIN (Text file busy): 'systemctl --user stop $SERVICE' or stop it manually, then install again"
+    # 走到这里服务已停、$BIN 可能已被半写：只有本次产出的备份能救回一个能用的服务。
+    if [[ -z "$BACKUP_PATH" ]]; then
+      # 首次安装此前没有 $BIN，本就没有回滚点，原报错已说清怎么继续。
+      if [[ -n "$holder" ]]; then
+        die "a daemon still holds $BIND_ADDR (pid $holder): stop it first with 'kill -TERM $holder' or rerun with --takeover, then install again"
+      fi
+      die "a running peco-daemon may still hold $BIN (Text file busy): 'systemctl --user stop $SERVICE' or stop it manually, then install again"
+    fi
+    if rollback_binary "$BACKUP_PATH"; then
+      die "安装失败，已恢复旧二进制并重启：$BIN <- $BACKUP_PATH（安装错误：$err）"
+    fi
+    die "安装失败且恢复失败，需人工：先 'systemctl --user stop $SERVICE'，再把 $BACKUP_PATH 覆盖到 $BIN，然后启动"
+  fi
+  prune_binary_backups "$keep"
+  if [[ -n "$BACKUP_PATH" ]]; then
+    log_info "backups kept: $keep (latest: $(basename "$BACKUP_PATH"))"
   fi
   log_info "binary installed: $BIN"
 }
@@ -860,6 +999,7 @@ cmd_check() {
 
 # ── 子命令：install ───────────────────────────────────────────────────────
 cmd_install() {
+  local backup
   resolve_paths 0 1
   step "Effective configuration"
   print_vars
@@ -874,6 +1014,8 @@ cmd_install() {
   validate_bind_addr "$BIND_ADDR"
   refuse_public_bind "$BIND_ADDR"
   refuse_protected_port "$BIND_ADDR"
+  # 备份份数也在这里验：装到一半才发现参数非法，服务已经停了。
+  require_keep_backups
   guard_data_root_change
   # 干净 clone 上 dist/ 还不存在，dist 校验必须等构建之后；--no-build 没有构建，
   # 只能在动手之前校验。
@@ -897,7 +1039,29 @@ cmd_install() {
   step "Starting service"
   systemctl --user enable "$SERVICE"
   systemctl --user restart "$SERVICE"
-  wait_healthy
+  # 新二进制起不来是最可能的失败形态：此时服务停着、旧二进制还躺在备份里，
+  # 故用软失败接住并回滚；硬 die 只会留下一个没人收拾的停机现场。
+  if ! wait_healthy 1; then
+    backup="$(latest_binary_backup)"
+    if [[ -z "$backup" ]]; then
+      die "daemon did not become healthy in 30s，且没有备份可回滚（首次安装）：$BIN 需人工处理"
+    fi
+    if rollback_binary "$backup"; then
+      die "新二进制没起来（daemon did not become healthy in 30s），已回滚到 $backup"
+    fi
+    die "回滚失败，需人工：新二进制没起来，备份 $backup 也没能跑起来（$BIN 与 $SERVICE 待检查）"
+  fi
+  if ! verify_running_binary; then
+    # 首次安装没有备份，进不了回滚分支：报清「没东西可恢复」比假装回滚过更诚实。
+    backup="$(latest_binary_backup)"
+    if [[ -z "$backup" ]]; then
+      die "装进去的二进制没有生效，且没有备份可回滚（首次安装）：$BIN 需人工处理"
+    fi
+    if rollback_binary "$backup"; then
+      die "已回滚：新二进制没能跑起来，$BIN 已恢复为最新备份并重启（服务状态见上）"
+    fi
+    die "回滚失败：$BIN 既不是刚装进去的二进制，备份也没能恢复；请人工检查（备份见 $(dirname "$BIN") 下的 *.bak-*）"
+  fi
   assert_data_root
   check_linger
   print_summary
@@ -1081,6 +1245,19 @@ guard_purge_target() {
   PURGE_TARGET="$resolved"
 }
 
+# 备份也是 $BIN 的残骸：--purge-bin 只删主文件等于把几百 MB 垃圾留在盘上。
+# 删之前先打印清单与总体积 —— 这是不可逆操作，用户得先看到自己要失去什么。
+purge_binary_backups() {
+  local path size
+  local -a backups=()
+  while IFS= read -r path; do backups+=("$path"); done < <(binary_backups_oldest_first)
+  (( ${#backups[@]} > 0 )) || return 0
+  size="$(du -ch -- "${backups[@]}" 2>/dev/null | tail -n 1 | cut -f1)"
+  log_warn "removing ${#backups[@]} binary backup(s), ${size:-size unknown} total:"
+  printf '    %s\n' "${backups[@]}"
+  rm -f -- "${backups[@]}"
+}
+
 report_purge_plan() {
   local target="$1" size
   size="$(du -sh -- "$target" 2>/dev/null | cut -f1 || true)"
@@ -1103,6 +1280,7 @@ cmd_uninstall() {
   if [[ "$PURGE_BIN" == "1" ]]; then
     rm -f "$BIN"
     log_info "binary removed: $BIN"
+    purge_binary_backups
   else
     log_info "binary kept: $BIN (use --purge-bin to remove)"
   fi
