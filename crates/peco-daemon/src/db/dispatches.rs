@@ -102,10 +102,9 @@ pub const TASK_TERMINAL_STATES: &[&str] =
     &["completed", "failed", "canceled", "timed_out", "rejected"];
 
 /// daemon 专有的任务态：派发方再也拿不到结果，既不算完成也不算失败。
-///
-/// 只在这里定义一次：唤醒侧合成消息时也要认它，两处各写一个字面量会让
-/// 「orphan 行给固定文案」在多一处地方悄悄失效。
-pub const TASK_ORPHAN_STATE: &str = "orphan";
+/// 字面量唯一定义在 core 的 `peco_core::tools::LEDGER_ORPHAN_STATE`，
+/// 写入侧、唤醒侧与台账读取侧共用一个串。
+pub const TASK_ORPHAN_STATE: &str = peco_core::tools::LEDGER_ORPHAN_STATE;
 
 /// 未终态台账的两个计数 —— 关闭门槛的唯一口径。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

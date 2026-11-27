@@ -206,4 +206,34 @@ mod tests {
             "别的目录的行不属于这个空间"
         );
     }
+
+    /// orphan 行带 `terminal_at`，必须能查到并原样带出状态串：
+    /// core 的台账回退靠它给专门文案，过滤掉就会把失联谎报成「不存在」。
+    #[tokio::test]
+    async fn orphan_rows_are_returned_with_their_state() {
+        let (pool, _dir) = test_pool().await;
+        seed(
+            &pool,
+            "t_orphan",
+            "/tmp/a",
+            crate::db::dispatches::TASK_ORPHAN_STATE,
+            true,
+        )
+        .await;
+        let ledger = SqliteTaskLedger::new(pool);
+
+        let row = ledger
+            .find_terminal(Path::new("/tmp/a"), "t_orphan")
+            .await
+            .unwrap()
+            .expect("orphan 行必须能查到");
+        assert_eq!(row.state, crate::db::dispatches::TASK_ORPHAN_STATE);
+
+        let row = ledger
+            .find_output(Path::new("/tmp/a"), "t_orphan")
+            .await
+            .unwrap()
+            .expect("orphan 行的正文查询同样要带出状态串");
+        assert_eq!(row.state, crate::db::dispatches::TASK_ORPHAN_STATE);
+    }
 }

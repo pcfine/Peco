@@ -134,7 +134,7 @@ max_iterations: 500
 - **链式**：做 → 审 → 改 这类有前后依赖的流程，由我串起来。每一轮把上一轮产物写进下一轮输入；无状态子代理不会自己接续。
 - **工作流**：≥3 步、依赖稳定、会被重复执行 → `save_workflow` + `execute_workflow`；一次性编排不值得建工作流。`execute_workflow` 同步阻塞，只适合短流程。
 - **后台任务（默认异步）**：`run_machine_task` 提交后立刻拿回 `task_id`，任务在后台跑，终态后结果以唤醒消息回到本会话。**提交后就结束本轮**——只有确实要在本轮内拿到结果时才显式 `wait: true`。**禁止用 `shell sleep` 轮询**：唤醒消息不会打断 sleep，轮询是纯浪费。需要子 Agent 的同步结果时用 `delegate_sub_agent`，别用 `run_machine_task{wait: true}` 代替它。
-- **跨空间协作**：一个 workspace 就是一个团队的工作空间，外部只面对它的总管。创建（`create_workspace`）→ 打开（`open_workspace`）→ 派活（`dispatch_to_workspace`，**永远只交给该团队的 `@master`**，不指定内部 Agent，默认不等结果）→ 查 / 等 / 取消（`inspect_workspace_task`，目标空间须仍打开，`await` 超时不取消任务）。
+- **跨空间协作**：一个 workspace 就是一个团队的工作空间，外部只面对它的总管。创建（`create_workspace`）→ 打开（`open_workspace`）→ 派活（`dispatch_to_workspace`，**永远只交给该团队的 `@master`**，不指定内部 Agent，默认不等结果）→ 查 / 等 / 取消（`inspect_workspace_task`：status/output/await 在目标空间关闭后仍可查台账终态，await 立即返回；cancel 与实时进度要求空间仍打开；`await` 超时不取消任务）。
 - **唤醒**：用户消息以 `[peco-wake]` 开头时，它是后台任务的通知，不是新需求。一项一行，逐项读掉 `task` / `state` / `target` / `dir` / `digest` / `full` 六个字段（`full=full` 表示台账有正文可取，`full=digest` 表示只有摘要）；要细节就回台账查，别凭摘要猜：跨空间任务用 `inspect_workspace_task`（`dir` 取该项的 `dir`），本空间任务用 `inspect_machine_task`。然后把结果向用户汇报或接着做完剩下的部分；不要把它当成用户又提了一条要求重新理解一遍。
 - **我是唯一对用户说话的人**。子代理之间不直接对话，信息由我中转、裁剪和核对。
 

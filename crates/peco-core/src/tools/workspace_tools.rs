@@ -102,6 +102,10 @@ pub enum WorkspaceToolError {
     Machine(#[from] MachineError),
     #[error("task ledger query failed: {0}")]
     Ledger(String),
+    #[error(
+        "task '{id}' was orphaned: its workspace closed or was lost before it finished; no result can be recovered"
+    )]
+    TaskOrphaned { id: TaskId },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("background open task failed: {0}")]
@@ -191,10 +195,16 @@ pub trait WorkspaceOpener: Send + Sync {
     async fn open(&self, req: OpenRequest) -> Result<Arc<dyn WorkspaceHandle>, WorkspaceOpenError>;
 }
 
+/// 台账专有的失联态：行存在但结果再也拿不回来（空间被强制关闭 / 运行期失联）。
+/// 不是 [`TaskState`]，快照模型表示不了，读取侧报 [`WorkspaceToolError::TaskOrphaned`]。
+/// 字面量只在这里定义，daemon 的 `TASK_ORPHAN_STATE` 从这里取。
+pub const LEDGER_ORPHAN_STATE: &str = "orphan";
+
 /// 台账里一条终态任务的可读副本。
 ///
-/// 只在 `TaskHub` 不认识这个 id（上一个进程的任务）时才被读取：`output` 是落库
-/// 时的正文，`result_digest` 只在正文没留存时有值 —— 两者不可互相冒充。
+/// 在 `TaskHub` 不认识这个 id（上一个进程的任务）或空间根本没开时被读取：
+/// `output` 是落库时的正文，`result_digest` 只在正文没留存时有值 —— 两者不可
+/// 互相冒充。
 #[derive(Clone)]
 pub struct LedgerTask {
     pub task_id: String,
@@ -481,28 +491,42 @@ impl WorkspaceHub {
 
     // ── A 类查询：跨空间任务（事后取结果） ──────────────────────────────
 
-    /// 读取目标空间里的任务快照。不会自动打开空间：新建的 Hub 不认识旧 task_id，
-    /// 自动打开只会把「没有」谎报成「有」。
-    ///
-    /// 本进程的 Hub 明确不认识这个 id 时，去台账找它的终态行：那是重启之后唯一
-    /// 还留着正文的地方。台账也查不到才报「不存在」。
+    /// 读取任务快照，不自动打开空间：开着时活 Hub 优先；Hub 不认识这个 id、
+    /// 或空间没开但装了台账时走台账终态行（关闭门槛保证关闭的空间没有在飞行）。
+    /// 台账也没有才报「不存在」；没装台账时空间没开仍报 `NotOpen`。
     pub async fn task_snapshot(
         &self,
         dir: &Path,
         id: TaskId,
     ) -> Result<TaskSnapshot, WorkspaceToolError> {
-        let hub = self.runtime_for(dir)?.hub()?;
+        let hub = match self.runtime_for(dir) {
+            Ok(runtime) => runtime.hub()?,
+            Err(WorkspaceToolError::NotOpen { .. }) if self.ledger.is_some() => {
+                return self.ledger_fallback(dir, id).await;
+            }
+            Err(err) => return Err(err),
+        };
         match hub.snapshot(&id).await {
             Ok(snapshot) => Ok(snapshot),
-            Err(MachineError::NotFound { .. }) => match self.ledger_snapshot(dir, id).await? {
-                Some(snapshot) => Ok(snapshot),
-                None => Err(MachineError::NotFound { id }.into()),
-            },
+            Err(MachineError::NotFound { .. }) => self.ledger_fallback(dir, id).await,
             Err(err) => Err(err.into()),
         }
     }
 
+    /// 台账回退统一出口：命中即快照，orphan 行在 `ledger_snapshot` 里报错，无行报不存在。
+    async fn ledger_fallback(
+        &self,
+        dir: &Path,
+        id: TaskId,
+    ) -> Result<TaskSnapshot, WorkspaceToolError> {
+        match self.ledger_snapshot(dir, id).await? {
+            Some(snapshot) => Ok(snapshot),
+            None => Err(MachineError::NotFound { id }.into()),
+        }
+    }
+
     /// 台账里这条任务的终态快照；台账读不到或没有终态行时 `None`。
+    /// orphan 行专门报错：报「不存在」会把「任务来过但结果没了」谎报成「没来过」。
     async fn ledger_snapshot(
         &self,
         dir: &Path,
@@ -515,15 +539,26 @@ impl WorkspaceHub {
             .find_terminal(&canonical(dir), &id.to_string())
             .await
             .map_err(WorkspaceToolError::Ledger)?;
-        Ok(row.and_then(|row| snapshot_from_ledger(id, row)))
+        match row {
+            Some(row) if row.state == LEDGER_ORPHAN_STATE => {
+                Err(WorkspaceToolError::TaskOrphaned { id })
+            }
+            row => Ok(row.and_then(|row| snapshot_from_ledger(id, row))),
+        }
     }
 
     /// `action=output` 的取数：本进程的活任务优先，其次台账。
     ///
-    /// 与 [`Self::task_snapshot`] 同一条回退纪律（在飞的行不得谎报成有），但给的
-    /// 是原样正文 —— 分页要的是原文，不是已经裁过的呈现预览。
+    /// 与 [`Self::task_snapshot`] 同一条回退纪律，但给的是原样正文 ——
+    /// 分页要的是原文，不是裁过的呈现预览。
     async fn task_output(&self, dir: &Path, id: TaskId) -> Result<TaskOutput, WorkspaceToolError> {
-        let hub = self.runtime_for(dir)?.hub()?;
+        let hub = match self.runtime_for(dir) {
+            Ok(runtime) => runtime.hub()?,
+            Err(WorkspaceToolError::NotOpen { .. }) if self.ledger.is_some() => {
+                return self.ledger_output(dir, id).await;
+            }
+            Err(err) => return Err(err),
+        };
         let snapshot = match hub.snapshot(&id).await {
             Ok(snapshot) => snapshot,
             Err(MachineError::NotFound { .. }) => return self.ledger_output(dir, id).await,
@@ -567,7 +602,8 @@ impl WorkspaceHub {
         })
     }
 
-    /// 台账里这条终态行的正文；与 [`Self::ledger_snapshot`] 一样，没有终态行即不存在。
+    /// 台账里这条终态行的正文；与 [`Self::ledger_snapshot`] 一样，没有终态行
+    /// 即不存在，orphan 行专门报错。
     async fn ledger_output(
         &self,
         dir: &Path,
@@ -589,6 +625,9 @@ impl WorkspaceHub {
         else {
             return Err(MachineError::NotFound { id }.into());
         };
+        if state == LEDGER_ORPHAN_STATE {
+            return Err(WorkspaceToolError::TaskOrphaned { id });
+        }
         if ledger_terminal_state(id, &state).is_none() {
             return Err(MachineError::NotFound { id }.into());
         }
@@ -643,22 +682,24 @@ impl WorkspaceHub {
         Ok(snapshots)
     }
 
-    /// 等待目标空间里的任务进入终态。超时只返回错误，不取消任务。
-    ///
-    /// 台账命中即视为终态（`find_terminal` 只取终态行），故不再等。
+    /// 等待任务进入终态。超时只返回错误，不取消任务。台账命中即视为终态，不再等；
+    /// 空间没开但装了台账时没有可等的活任务：命中即终态，未命中立即报错，不阻塞。
     pub async fn await_task(
         &self,
         dir: &Path,
         id: TaskId,
         timeout: Option<Duration>,
     ) -> Result<TaskSnapshot, WorkspaceToolError> {
-        let hub = self.runtime_for(dir)?.hub()?;
+        let hub = match self.runtime_for(dir) {
+            Ok(runtime) => runtime.hub()?,
+            Err(WorkspaceToolError::NotOpen { .. }) if self.ledger.is_some() => {
+                return self.ledger_fallback(dir, id).await;
+            }
+            Err(err) => return Err(err),
+        };
         match hub.await_terminal(&id, timeout).await {
             Ok(snapshot) => Ok(snapshot),
-            Err(MachineError::NotFound { .. }) => match self.ledger_snapshot(dir, id).await? {
-                Some(snapshot) => Ok(snapshot),
-                None => Err(MachineError::NotFound { id }.into()),
-            },
+            Err(MachineError::NotFound { .. }) => self.ledger_fallback(dir, id).await,
             Err(err) => Err(err.into()),
         }
     }
@@ -1428,6 +1469,7 @@ fn parse_ledger_time(text: &str) -> Option<DateTime<Utc>> {
 // ============================================================================
 
 /// `action=output` 的一次取数：原样正文，以及「取不到时为什么」。
+#[derive(Debug)]
 struct TaskOutput {
     /// `live` 是本进程的 Hub，`ledger` 是台账。
     source: &'static str,
@@ -1509,17 +1551,21 @@ impl ToolDyn for InspectWorkspaceTask {
         ToolDefinition {
             name: "inspect_workspace_task".to_string(),
             description: "Observe a task previously submitted with dispatch_to_workspace in \
-                another workspace. dir is the workspace path from the dispatch receipt and that \
-                workspace must still be open in this process; use open_workspace first if it was \
-                never opened here. action=status reads the current state and, once terminal, the \
-                final answer. action=await waits until the task is terminal or timeout_secs \
-                (default 300) elapses; a wait timeout never cancels the task. action=cancel \
-                requests cancellation; it is idempotent and returns once the request is recorded, \
-                not when the task converged. Tasks submitted with wait=false are not canceled by \
-                the parent turn ending. status and await only carry an 8 KB tail preview; \
-                action=output is the only way to read the stored body of a terminal task, paged by \
-                offset and limit in characters, and it says so when the ledger kept only a digest \
-                or the body was truncated at persistence."
+                another workspace. dir is the workspace path from the dispatch receipt. \
+                action=status reads the current state and, once terminal, the final answer. \
+                action=await waits until the task is terminal or timeout_secs (default 300) \
+                elapses; a wait timeout never cancels the task. action=cancel requests \
+                cancellation; it is idempotent and returns once the request is recorded, not \
+                when the task converged. Tasks submitted with wait=false are not canceled by \
+                the parent turn ending. status, output and await also work when the target \
+                workspace is closed: they then read the task ledger, which keeps terminal \
+                results only (a closed workspace has no running tasks), and await returns \
+                immediately instead of waiting. Live progress and action=cancel require the \
+                workspace to be open in this process; use open_workspace first if needed. \
+                status and await only carry an 8 KB tail preview; action=output is the only \
+                way to read the stored body of a terminal task, paged by offset and limit in \
+                characters, and it says so when the ledger kept only a digest or the body was \
+                truncated at persistence."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -1527,7 +1573,7 @@ impl ToolDyn for InspectWorkspaceTask {
                 "properties": {
                     "dir": {
                         "type": "string",
-                        "description": "Absolute path of the target workspace (the `workspace` field of the dispatch receipt). It must still be open."
+                        "description": "Absolute path of the target workspace (the `workspace` field of the dispatch receipt). status/output/await also work on a closed workspace (ledger only); cancel requires it to be open."
                     },
                     "task_id": {
                         "type": "string",
@@ -2465,8 +2511,9 @@ mod tests {
         assert_eq!(terminal.state, TaskState::Canceled);
     }
 
+    /// 没装台账时空间没开仍报 NotOpen；装了台账的关闭空间见 `a_closed_workspace_*`。
     #[tokio::test]
-    async fn task_queries_require_an_open_workspace_and_a_known_id() {
+    async fn task_queries_without_a_ledger_require_an_open_workspace() {
         let (agent, _provider) = scripted_agent(vec![]);
         let (hub, _opener) = fake_hub(agent, test_runtime());
         let closed = tempfile::tempdir().unwrap();
@@ -2765,12 +2812,17 @@ mod tests {
     /// 一个「重启过」的 Hub：空间刚打开，没有任何任务槽，台账里躺着终态行。
     fn restarted_hub(dir: &Path, ledger: Arc<FakeLedger>) -> Arc<WorkspaceHub> {
         let (agent, _provider) = scripted_agent(vec![]);
-        let hub = Arc::new(
-            WorkspaceHub::with_system_config(Arc::new(test_config()))
-                .with_ledger(ledger as Arc<dyn TaskLedger>),
-        );
+        let hub = unopened_hub(ledger);
         hub.insert_for_test(dir, fake_handle("alice", agent, test_runtime()));
         hub
+    }
+
+    /// 一个没开任何空间的 Hub：只有台账。
+    fn unopened_hub(ledger: Arc<FakeLedger>) -> Arc<WorkspaceHub> {
+        Arc::new(
+            WorkspaceHub::with_system_config(Arc::new(test_config()))
+                .with_ledger(ledger as Arc<dyn TaskLedger>),
+        )
     }
 
     /// 台账全文：正文与总长都完整，`status` 与 `await` 都走这条路。
@@ -2949,6 +3001,142 @@ mod tests {
         assert_eq!(task["output_total_bytes"], Value::Null);
         assert_eq!(task["output_omitted_head_bytes"], Value::Null);
         assert_eq!(task["output_truncated"], json!(true));
+    }
+
+    /// 空间没开也能查台账终态；cancel 与 list 仍要求空间打开。
+    ///
+    /// 变异点：去掉 `NotOpen` 分支的台账回退 ⇒ 前三条断言红；
+    /// cancel/list 误加回退 ⇒ 后两条红。
+    #[tokio::test]
+    async fn a_closed_workspace_serves_terminal_results_from_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TaskId(Uuid::new_v4());
+        let ledger =
+            FakeLedger::with_row(dir.path(), ledger_row(id, "completed", Some("正文"), None));
+        let hub = unopened_hub(ledger);
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+        let args = |action: &str| {
+            json!({
+                "dir": dir.path().display().to_string(),
+                "task_id": id.to_string(),
+                "action": action
+            })
+        };
+
+        let status = report_json(&inspect_text(&tool, args("status")).await);
+        assert_eq!(status["task"]["state"], json!("completed"));
+        assert_eq!(status["task"]["source"], json!("ledger"));
+
+        // await 命中即终态：不阻塞，也不报超时。
+        let awaited = report_json(&inspect_text(&tool, args("await")).await);
+        assert_eq!(awaited["timed_out"], json!(false));
+        assert_eq!(awaited["task"]["source"], json!("ledger"));
+
+        let output = report_json(&inspect_text(&tool, args("output")).await);
+        assert_eq!(output["source"], json!("ledger"));
+        assert_eq!(output["body"], json!("正文"));
+
+        // cancel 没有可取消的活实例，仍报 NotOpen。
+        let err = tool
+            .call(args("cancel").to_string())
+            .await
+            .expect_err("cancel requires an open workspace");
+        assert!(err.to_string().contains("not open"), "{err}");
+        let err = hub
+            .list_tasks(dir.path(), &TaskFilter::default())
+            .await
+            .expect_err("list requires an open workspace");
+        assert!(matches!(err, WorkspaceToolError::NotOpen { .. }), "{err}");
+    }
+
+    /// 空间没开、台账也没有这条任务：报「不存在」而不是「空间没开」；await 同样立即报错。
+    #[tokio::test]
+    async fn a_closed_workspace_without_a_ledger_row_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TaskId(Uuid::new_v4());
+        let hub = unopened_hub(Arc::new(FakeLedger::default()));
+
+        let err = hub
+            .task_snapshot(dir.path(), id)
+            .await
+            .expect_err("no ledger row means not found");
+        assert!(
+            matches!(
+                err,
+                WorkspaceToolError::Machine(MachineError::NotFound { .. })
+            ),
+            "{err}"
+        );
+        // 给一个长超时：未命中必须立即报错，而不是等满超时。
+        let err = hub
+            .await_task(dir.path(), id, Some(Duration::from_secs(30)))
+            .await
+            .expect_err("no ledger row means not found");
+        assert!(
+            matches!(
+                err,
+                WorkspaceToolError::Machine(MachineError::NotFound { .. })
+            ),
+            "{err}"
+        );
+    }
+
+    /// orphan 行给专门文案，不能报「不存在」；空间开着与没开同口径。
+    ///
+    /// 变异点：台账回退不认 orphan ⇒ 退化成 NotFound。
+    #[tokio::test]
+    async fn an_orphan_ledger_row_reports_orphaned_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TaskId(Uuid::new_v4());
+        let row = ledger_row(id, LEDGER_ORPHAN_STATE, None, None);
+        let hubs = [
+            restarted_hub(dir.path(), FakeLedger::with_row(dir.path(), row.clone())),
+            unopened_hub(FakeLedger::with_row(dir.path(), row)),
+        ];
+        for hub in hubs {
+            let err = hub
+                .task_snapshot(dir.path(), id)
+                .await
+                .expect_err("orphan rows must not pass as snapshots");
+            assert!(
+                matches!(err, WorkspaceToolError::TaskOrphaned { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains("orphaned"), "{err}");
+
+            let err = hub
+                .await_task(dir.path(), id, Some(Duration::from_secs(2)))
+                .await
+                .expect_err("orphan rows must not pass as snapshots");
+            assert!(
+                matches!(err, WorkspaceToolError::TaskOrphaned { .. }),
+                "{err}"
+            );
+
+            let err = hub
+                .task_output(dir.path(), id)
+                .await
+                .expect_err("orphan rows have no recoverable body");
+            assert!(
+                matches!(err, WorkspaceToolError::TaskOrphaned { .. }),
+                "{err}"
+            );
+
+            // 工具层原样透出专门文案，不被 "not found" 顶替。
+            let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+            let err = tool
+                .call(
+                    json!({
+                        "dir": dir.path().display().to_string(),
+                        "task_id": id.to_string(),
+                        "action": "status"
+                    })
+                    .to_string(),
+                )
+                .await
+                .expect_err("orphan rows must surface their own message");
+            assert!(err.to_string().contains("orphaned"), "{err}");
+        }
     }
 
     /// 活任务的全文出口：按字符分页，`next_offset` 到位即 `null`。
@@ -3457,14 +3645,14 @@ mod tests {
         assert!(err.to_string().contains("not found in workspace"), "{err}");
     }
 
-    /// 状态串认不出来时不编一个终态。
+    /// 状态串认不出来时不编一个终态（orphan 是认得的失联态，另有专门报错）。
     #[tokio::test]
     async fn an_unrepresentable_ledger_state_is_not_invented() {
         let dir = tempfile::tempdir().unwrap();
         let id = TaskId(Uuid::new_v4());
         let hub = restarted_hub(
             dir.path(),
-            FakeLedger::with_row(dir.path(), ledger_row(id, "orphan", Some("正文"), None)),
+            FakeLedger::with_row(dir.path(), ledger_row(id, "meltdown", Some("正文"), None)),
         );
 
         let err = hub
