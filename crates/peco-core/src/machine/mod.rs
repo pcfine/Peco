@@ -11,14 +11,14 @@ pub mod state;
 pub mod store;
 
 pub use crate::machine::machine::{Machine, MachineDescriptor, MachineError};
-pub use agent::{AgentMachine, AgentMachineConfig};
+pub use agent::{AgentMachine, AgentMachineConfig, MAX_ARTIFACTS_PER_TASK, artifact_from_decl};
 pub use echo::EchoMachine;
 pub use hub::{HubConfig, ObsStream, TaskHub};
 pub use model::{
     Artifact, ArtifactId, OutputView, Progress, TaggedJson, Task, TaskContext, TaskError,
     TaskFilter, TaskId, TaskOutcome, TaskSnapshot, TaskSource,
 };
-pub use runtime::{MachineRuntime, validate_agent_name};
+pub use runtime::{CONVERSATION_KIND_PREFIX, MachineRuntime, validate_agent_name};
 pub use sink::{SinkError, TaskSink};
 pub use state::{ObsEvent, OutputChunk, TaskState, Update, UpdateBody, UpdateOrigin};
 pub use store::{InMemoryStore, StoreError, TaskStore};

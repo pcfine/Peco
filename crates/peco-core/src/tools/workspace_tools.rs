@@ -23,6 +23,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use model_provider::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -36,14 +37,16 @@ use crate::agent::{Agent, AgentError, MASTER_AGENT_NAME};
 use crate::config::{SystemConfig, system_config};
 use crate::machine::runtime::RuntimeError;
 use crate::machine::{
-    MachineError, MachineRuntime, ObsStream, OutputView, Progress, TaggedJson, TaskFilter, TaskId,
-    TaskOutcome, TaskSnapshot, TaskSource, TaskState,
+    Machine, MachineError, MachineRuntime, ObsStream, OutputView, Progress, TaggedJson, TaskFilter,
+    TaskHub, TaskId, TaskOutcome, TaskSnapshot, TaskSource, TaskState,
 };
 use crate::workspace::manifest::{self, ManifestError, WorkspaceManifest};
 use crate::workspace::{WorkDir, WorkSpace};
 
 /// 派发任务在 Hub 台账里的来源标签。
 const DISPATCH_ORIGIN: &str = "dispatch_to_workspace";
+/// 会话模式任务自带的标签：观察侧与 UI 据此区分「这条任务在空间会话里跑」。
+const LABEL_DISPATCH_MODE: &str = "dispatch_mode";
 /// 回执正文上限：与 `run_machine_task` 的单任务预览同档。
 const MAX_OUTPUT_CHARS: usize = 8 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -78,6 +81,10 @@ pub enum WorkspaceToolError {
     NotOpen { dir: String },
     #[error("workspace '{dir}' is closing; retry after the close finishes")]
     Busy { dir: String },
+    /// 与 [`Busy`](Self::Busy) 分开：那是空间正在关闭，这是空间里有东西在跑。
+    /// `reason` 的形状是 `"<blocker>: <detail>"`，派发侧读第一个词就能决策。
+    #[error("workspace '{dir}' is occupied: {reason}")]
+    WorkspaceOccupied { dir: String, reason: String },
     #[error("team '{team}' does not exist or is not a directory")]
     TeamMissing { team: String },
     #[error("team '{team}' has no @master agent")]
@@ -134,6 +141,43 @@ pub struct WorkspaceInfo {
     pub already_open: bool,
 }
 
+/// 派发模式：同一份任务身份，两种执行体。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchMode {
+    /// 独立的临时 looper：与目标空间的会话无关，可并行。
+    #[default]
+    Task,
+    /// 目标空间 `@master` 会话里的一轮对话：空间可见、可控制、有历史。
+    Conversation,
+}
+
+impl DispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Conversation => "conversation",
+        }
+    }
+
+    /// 非法值在这里就拒：交给下游只会变成「未知 mode」，错误点离原因更远。
+    pub fn parse(raw: &str) -> Result<Self, WorkspaceToolError> {
+        match raw {
+            "task" => Ok(Self::Task),
+            "conversation" => Ok(Self::Conversation),
+            other => Err(WorkspaceToolError::InvalidArgument(format!(
+                "mode must be \"{}\" or \"{}\", got \"{other}\"",
+                Self::Task.as_str(),
+                Self::Conversation.as_str()
+            ))),
+        }
+    }
+}
+
+/// 回执里 `mode` 的缺省值：老回执（无此字段）读出来就是 task 模式。
+fn default_mode_task() -> String {
+    DispatchMode::Task.as_str().to_string()
+}
+
 /// 一次跨空间派发的回执。
 ///
 /// `Deserialize` 供观察侧从工具结果原文还原：hook 只认这个形状，不猜其它包装。
@@ -147,6 +191,9 @@ pub struct DispatchReceipt {
     pub output: Option<String>,
     /// `wait=true` 到点仍未终态：任务没有取消，只是本次没等到。
     pub timed_out: bool,
+    /// 本次派发用的模式，取值见 [`DispatchMode`]。
+    #[serde(default = "default_mode_task")]
+    pub mode: String,
 }
 
 // ============================================================================
@@ -169,6 +216,58 @@ pub trait WorkspaceHandle: Send + Sync {
     }
     fn master_agent(&self) -> Result<Arc<Agent>, AgentError>;
     fn machine_runtime(&self) -> Weak<MachineRuntime>;
+    /// 会话模式派发：宿主准入 + 执行体。`None` = 本宿主不支持会话模式
+    /// （含「宿主尚未装配完」），此时另一模式与 `run_machine_task` 完全走原路。
+    ///
+    /// 每次调用返回一个新对象：调用方不缓存、不跨 dispatch 复用。
+    fn conversation_dispatch(&self) -> Option<Arc<dyn ConversationDispatch>> {
+        None
+    }
+}
+
+/// 会话模式的宿主缝：准入（是否需要排队由宿主决定）与执行体都在宿主侧。
+///
+/// core 只保证守卫的 drop 时机 —— 准入锁的实现、空闲判据的数据源都不进 core。
+#[async_trait]
+pub trait ConversationDispatch: Send + Sync {
+    /// task 模式准入：持准入锁查「本空间是否有会话任务在飞」，有则 `Err(reason)`。
+    /// 返回的守卫**必须持有到 `hub.submit` 返回之后**再 drop。
+    async fn admit_task(&self) -> Result<TaskAdmission, String>;
+
+    /// 会话模式准入：持准入锁做空闲预检。
+    /// `Err(reason)` = 忙，零副作用（不建会话、不建任务、不写任何表）。
+    async fn admit_conversation(&self) -> Result<ConversationAdmission, String>;
+}
+
+/// 准入守卫：只负责「活到 submit 返回」。
+///
+/// 持 `OwnedMutexGuard`（`'static`，可跨 crate 传递、可跨 await 持有，unwind 时
+/// 随栈展开释放，且 tokio 的 Mutex 不毒化）。
+// 字段只为 Drop 时机而存在，本 crate 没有读它的地方。
+#[allow(dead_code)]
+pub struct TaskAdmission(OwnedMutexGuard<()>);
+
+impl TaskAdmission {
+    pub fn new(guard: OwnedMutexGuard<()>) -> Self {
+        Self(guard)
+    }
+}
+
+/// 会话模式的准入结果：一次性执行体 + 与 [`TaskAdmission`] 同一把锁的守卫。
+pub struct ConversationAdmission {
+    /// 一次性执行体，`kind` = `conversation:<name>`。
+    pub machine: Arc<dyn Machine>,
+    /// 只为 drop 而存在：`submit` 返回后由 core 随本结构体释放。
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl ConversationAdmission {
+    pub fn new(machine: Arc<dyn Machine>, guard: OwnedMutexGuard<()>) -> Self {
+        Self {
+            machine,
+            _guard: guard,
+        }
+    }
 }
 
 /// 一次打开请求。`dir` 必须已规范化（`ensure_open` 负责）。
@@ -418,6 +517,9 @@ impl WorkspaceHub {
     ///
     /// `wait=false` 只提交并返回 task_id；`wait=true` 等到终态或 `timeout_secs`。
     /// 等待超时不是取消：任务继续在目标 workspace 的 Hub 里运行。
+    ///
+    /// `mode` 决定任务在哪跑：独立临时 looper（可并行、空间不可见），或目标空间
+    /// `@master` 会话里的一轮对话（要求该空间空闲，否则同步报错）。
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch(
         &self,
@@ -426,6 +528,7 @@ impl WorkspaceHub {
         wait: bool,
         deadline_secs: Option<u64>,
         timeout_secs: Option<u64>,
+        mode: DispatchMode,
         label: Option<&str>,
     ) -> Result<DispatchReceipt, WorkspaceToolError> {
         let prompt = required_text(prompt, "prompt", MAX_PROMPT_CHARS)?;
@@ -449,22 +552,17 @@ impl WorkspaceHub {
         let dir = existing_dir(dir)?;
         let handle = self.ensure_open(&dir, label).await?;
 
-        let runtime = handle
-            .machine_runtime()
-            .upgrade()
-            .ok_or(WorkspaceToolError::RuntimeGone)?;
-        let kind = runtime.ensure_machine_named(MASTER_AGENT_NAME, || handle.master_agent())?;
-        let hub = runtime.hub()?;
-
-        let task = build_task(
-            &kind,
-            &prompt,
-            deadline_secs,
-            handle.user_id(),
-            !wait,
-            DISPATCH_ORIGIN,
-        );
-        let task_id = hub.submit(&kind, task).await?;
+        // 两个模式各自完成准入与提交：放锁点必须落在 submit 之后，写成一处才看得出持有期。
+        let (hub, task_id) = match mode {
+            DispatchMode::Task => {
+                self.submit_task_mode(&dir, &handle, &prompt, deadline_secs, wait)
+                    .await?
+            }
+            DispatchMode::Conversation => {
+                self.submit_conversation_mode(&dir, &handle, &prompt, deadline_secs, wait)
+                    .await?
+            }
+        };
 
         let snapshot = if wait {
             match hub.await_terminal(&task_id, Some(timeout)).await {
@@ -486,7 +584,101 @@ impl WorkspaceHub {
             state: snapshot.state.as_str().to_string(),
             output: output_of(&snapshot),
             timed_out: wait && !snapshot.state.is_terminal(),
+            mode: mode.as_str().to_string(),
         })
+    }
+
+    /// task 模式：宿主提供注入缝时多一道准入（会话任务在飞就同步拒绝），
+    /// 没有注入缝时不多任何一步。
+    async fn submit_task_mode(
+        &self,
+        dir: &Path,
+        handle: &Arc<dyn WorkspaceHandle>,
+        prompt: &str,
+        deadline_secs: Option<u64>,
+        wait: bool,
+    ) -> Result<(Arc<TaskHub>, TaskId), WorkspaceToolError> {
+        let admission = match handle.conversation_dispatch() {
+            Some(dispatch) => Some(dispatch.admit_task().await.map_err(|reason| {
+                WorkspaceToolError::WorkspaceOccupied {
+                    dir: dir.display().to_string(),
+                    reason,
+                }
+            })?),
+            None => None,
+        };
+
+        let runtime = handle
+            .machine_runtime()
+            .upgrade()
+            .ok_or(WorkspaceToolError::RuntimeGone)?;
+        let kind = runtime.ensure_machine_named(MASTER_AGENT_NAME, || handle.master_agent())?;
+        let hub = runtime.hub()?;
+
+        let task = build_task(
+            &kind,
+            prompt,
+            deadline_secs,
+            handle.user_id(),
+            !wait,
+            DISPATCH_ORIGIN,
+        );
+        let task_id = hub.submit(&kind, task).await?;
+        // 放锁点：submit 返回后 Hub 已收下这条任务，「谁在跑」的判据从此看得见它。
+        drop(admission);
+        Ok((hub, task_id))
+    }
+
+    /// 会话模式：任务成为目标空间 `@master` 会话里的一轮对话。
+    ///
+    /// 宿主没提供注入缝时与「宿主尚未装配完」同形，一律报不支持 —— 不确定能否
+    /// 执行时不该悄悄退化成另一模式。
+    async fn submit_conversation_mode(
+        &self,
+        dir: &Path,
+        handle: &Arc<dyn WorkspaceHandle>,
+        prompt: &str,
+        deadline_secs: Option<u64>,
+        wait: bool,
+    ) -> Result<(Arc<TaskHub>, TaskId), WorkspaceToolError> {
+        let dispatch = handle.conversation_dispatch().ok_or_else(|| {
+            WorkspaceToolError::InvalidArgument(
+                "conversation mode is not supported by this host".to_string(),
+            )
+        })?;
+        // 准入守卫活到 submit 之后：预检与提交之间的窗口由它闭合。
+        let admission = dispatch.admit_conversation().await.map_err(|reason| {
+            WorkspaceToolError::WorkspaceOccupied {
+                dir: dir.display().to_string(),
+                reason,
+            }
+        })?;
+
+        let runtime = handle
+            .machine_runtime()
+            .upgrade()
+            .ok_or(WorkspaceToolError::RuntimeGone)?;
+        // 独立 kind：会话执行体替换多少次都不动 `agent:<name>` 那一格。
+        let kind =
+            runtime.ensure_machine_instance(MASTER_AGENT_NAME, Arc::clone(&admission.machine))?;
+        let hub = runtime.hub()?;
+
+        let mut task = build_task(
+            &kind,
+            prompt,
+            deadline_secs,
+            handle.user_id(),
+            !wait,
+            DISPATCH_ORIGIN,
+        );
+        task.labels.insert(
+            LABEL_DISPATCH_MODE.to_string(),
+            DispatchMode::Conversation.as_str().to_string(),
+        );
+        let task_id = hub.submit(&kind, task).await?;
+        // 放锁点：submit 返回后 Hub 已收下这条任务，反向排他的判据从此看得见它。
+        drop(admission);
+        Ok((hub, task_id))
     }
 
     // ── A 类查询：跨空间任务（事后取结果） ──────────────────────────────
@@ -1282,10 +1474,14 @@ impl ToolDyn for DispatchToWorkspace {
             description:
                 "Hand a task to a workspace's team master (@master) and return a receipt. \
                 The target is addressed by its directory; it is opened automatically when needed, \
-                in which case label is required. By default this does not wait: it returns \
-                dispatch_id and task_id right after submission. Set wait=true to block until the \
-                task is terminal or timeout_secs (default 300) elapses; a wait timeout never \
-                cancels the task. Callers cannot choose internal agents."
+                in which case label is required. By default the task runs in an independent \
+                ephemeral looper (mode=task): it is invisible to the target space's conversation. \
+                With mode=conversation the task runs as one turn inside the target space's \
+                @master space conversation, so the history there is what the target sees. By \
+                default this does not wait: it returns dispatch_id and task_id right after \
+                submission. Set wait=true to block until the task is terminal or timeout_secs \
+                (default 300) elapses; a wait timeout never cancels the task. Callers cannot \
+                choose internal agents."
                     .to_string(),
             parameters: json!({
                 "type": "object",
@@ -1297,7 +1493,7 @@ impl ToolDyn for DispatchToWorkspace {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "The complete task description handed to the team master as one user message. It cannot see this conversation."
+                        "description": "The complete task description handed to the team master as one user message. In task mode it cannot see this conversation. In conversation mode it becomes your message in the target space's @master conversation, which does see that space's history."
                     },
                     "wait": {
                         "type": "boolean",
@@ -1316,6 +1512,12 @@ impl ToolDyn for DispatchToWorkspace {
                         "maximum": MAX_TIMEOUT_SECS,
                         "default": DEFAULT_TIMEOUT_SECS,
                         "description": "Upper bound for the wait phase when wait=true. Expiry is not a cancellation."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["task", "conversation"],
+                        "default": "task",
+                        "description": "task: independent ephemeral looper (parallel, invisible to the space conversation). conversation: run as one turn inside the target space's @master space conversation; requires the target space to be fully idle, otherwise fails immediately. Cannot target the space you are currently running in (your own turn/task keeps it busy) — inside your own turn use delegate_sub_agent or run_machine_task instead. When a conversation task is running in a space, dispatching to that space in task mode is refused."
                     },
                     "label": {
                         "type": "string",
@@ -1340,10 +1542,13 @@ impl ToolDyn for DispatchToWorkspace {
                 wait: bool,
                 deadline_secs: Option<u64>,
                 timeout_secs: Option<u64>,
+                #[serde(default = "default_mode_task")]
+                mode: String,
                 label: Option<String>,
             }
 
             let parsed: Args = serde_json::from_str(&args).map_err(ToolError::JsonError)?;
+            let mode = DispatchMode::parse(&parsed.mode)?;
             let hub = self.hub.upgrade().ok_or(WorkspaceToolError::HubGone)?;
             let receipt = hub
                 .dispatch(
@@ -1352,6 +1557,7 @@ impl ToolDyn for DispatchToWorkspace {
                     parsed.wait,
                     parsed.deadline_secs,
                     parsed.timeout_secs,
+                    mode,
                     parsed.label.as_deref(),
                 )
                 .await?;
@@ -1734,7 +1940,7 @@ fn task_error(dir: &Path, id: TaskId, err: WorkspaceToolError) -> ToolError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1746,7 +1952,9 @@ mod tests {
         GateTool, completed, scripted_agent, scripted_agent_with_tools, tool_call_response,
     };
     use crate::config::{McpConfig, ProvidersConfig};
-    use crate::machine::{HubConfig, TaskId};
+    use crate::machine::{
+        HubConfig, MachineDescriptor, SinkError, Task, TaskId, TaskSink, TaskState,
+    };
     use crate::workspace::manifest::{MANIFEST_FILE, MANIFEST_FORMAT};
 
     fn test_config() -> SystemConfig {
@@ -1791,6 +1999,10 @@ mod tests {
         user_id: String,
         agent: Arc<Agent>,
         runtime: Arc<MachineRuntime>,
+        /// `None` = 宿主没有会话模式，正是「没有注入缝」的宿主。
+        conversation: Option<Arc<dyn ConversationDispatch>>,
+        /// 准入锁探针：`machine_runtime()` 落在准入之后、提交之前，锁那时不该空闲。
+        admit_probe: Option<Arc<tokio::sync::Mutex<()>>>,
     }
 
     impl WorkspaceHandle for FakeHandle {
@@ -1807,7 +2019,17 @@ mod tests {
         }
 
         fn machine_runtime(&self) -> Weak<MachineRuntime> {
+            if let Some(probe) = &self.admit_probe {
+                assert!(
+                    probe.try_lock().is_err(),
+                    "the admission guard must still be held here"
+                );
+            }
             Arc::downgrade(&self.runtime)
+        }
+
+        fn conversation_dispatch(&self) -> Option<Arc<dyn ConversationDispatch>> {
+            self.conversation.clone()
         }
     }
 
@@ -1816,6 +2038,16 @@ mod tests {
         agent: Arc<Agent>,
         runtime: Arc<MachineRuntime>,
     ) -> Arc<dyn WorkspaceHandle> {
+        fake_handle_with_seam(user_id, agent, runtime, None, None)
+    }
+
+    fn fake_handle_with_seam(
+        user_id: &str,
+        agent: Arc<Agent>,
+        runtime: Arc<MachineRuntime>,
+        conversation: Option<Arc<dyn ConversationDispatch>>,
+        admit_probe: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> Arc<dyn WorkspaceHandle> {
         runtime
             .ensure_machine_named(MASTER_AGENT_NAME, || Ok(agent.clone()))
             .expect("register the master machine");
@@ -1823,6 +2055,8 @@ mod tests {
             user_id: user_id.to_string(),
             agent,
             runtime,
+            conversation,
+            admit_probe,
         })
     }
 
@@ -2154,7 +2388,15 @@ mod tests {
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime));
 
         let receipt = hub
-            .dispatch(dir.path(), "hi", true, None, Some(5), None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
 
@@ -2192,7 +2434,15 @@ mod tests {
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
 
         let receipt = hub
-            .dispatch(dir.path(), "hi", false, None, None, None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         assert!(!receipt.task_id.is_empty());
@@ -2233,7 +2483,15 @@ mod tests {
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
 
         let receipt = hub
-            .dispatch(dir.path(), "hi", true, None, Some(1), None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(1),
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         assert!(
@@ -2265,7 +2523,7 @@ mod tests {
         let dir = Path::new(&info.dir);
 
         let err = hub
-            .dispatch(dir, "hi", true, None, Some(5), None)
+            .dispatch(dir, "hi", true, None, Some(5), DispatchMode::Task, None)
             .await
             .expect_err("a cold dispatch without label must be rejected");
         assert!(
@@ -2274,7 +2532,15 @@ mod tests {
         );
 
         let receipt = hub
-            .dispatch(dir, "hi", true, None, Some(5), Some("alice"))
+            .dispatch(
+                dir,
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                Some("alice"),
+            )
             .await
             .expect("dispatch with auto-open");
         assert_eq!(receipt.output.as_deref(), Some("done"));
@@ -2381,7 +2647,15 @@ mod tests {
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
 
         let receipt = hub
-            .dispatch(dir.path(), "hi", false, None, None, None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         let id = TaskId(receipt.task_id.parse().expect("task id"));
@@ -2432,20 +2706,36 @@ mod tests {
         );
 
         let first = TaskId(
-            hub.dispatch(dir.path(), "hi", false, None, None, None)
-                .await
-                .expect("dispatch")
-                .task_id
-                .parse()
-                .expect("task id"),
+            hub.dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
+            .await
+            .expect("dispatch")
+            .task_id
+            .parse()
+            .expect("task id"),
         );
         let second = TaskId(
-            hub.dispatch(dir.path(), "hello", false, None, None, None)
-                .await
-                .expect("dispatch")
-                .task_id
-                .parse()
-                .expect("task id"),
+            hub.dispatch(
+                dir.path(),
+                "hello",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
+            .await
+            .expect("dispatch")
+            .task_id
+            .parse()
+            .expect("task id"),
         );
 
         let snapshots = hub.list_tasks(dir.path(), &filter).await.expect("list");
@@ -2495,7 +2785,15 @@ mod tests {
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
 
         let receipt = hub
-            .dispatch(dir.path(), "hi", false, None, None, None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         let id = TaskId(receipt.task_id.parse().expect("task id"));
@@ -2564,7 +2862,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
         let receipt = hub
-            .dispatch(dir.path(), "hi", true, None, Some(5), None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
 
@@ -2641,7 +2947,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
         let receipt = hub
-            .dispatch(dir.path(), "hi", false, None, None, None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         let id = TaskId(receipt.task_id.parse().expect("task id"));
@@ -3151,7 +3465,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
         let receipt = hub
-            .dispatch(dir.path(), "hi", true, None, Some(5), None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
@@ -3231,7 +3553,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
         let receipt = hub
-            .dispatch(dir.path(), "hi", true, None, Some(5), None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
@@ -3333,7 +3663,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
         let receipt = hub
-            .dispatch(dir.path(), "hi", false, None, None, None)
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Task,
+                None,
+            )
             .await
             .expect("dispatch");
         entered.notified().await;
@@ -3783,5 +4121,528 @@ mod tests {
             .await
             .expect_err("a different label must not silently rebind the scope");
         assert!(err.to_string().contains("already open"), "{err}");
+    }
+
+    // ── 会话模式：注入缝、准入持有期、labels ────────────────────────────
+
+    /// 准入锁探针挂在 `descriptor()` 上：`hub.submit` 之前 core 最后一次调进执行体
+    /// 就是这里，锁提前放了立刻看得见。
+    struct ProbedMachine {
+        kind: String,
+        probe: Arc<tokio::sync::Mutex<()>>,
+        text: String,
+    }
+
+    impl ProbedMachine {
+        fn new(kind: &str, probe: Arc<tokio::sync::Mutex<()>>, text: &str) -> Self {
+            Self {
+                kind: kind.to_string(),
+                probe,
+                text: text.to_string(),
+            }
+        }
+    }
+
+    fn sink_unavailable(err: SinkError) -> MachineError {
+        MachineError::Unavailable {
+            reason: err.to_string(),
+        }
+    }
+
+    #[async_trait]
+    impl Machine for ProbedMachine {
+        fn descriptor(&self) -> MachineDescriptor {
+            assert!(
+                self.probe.try_lock().is_err(),
+                "the admission guard must still be held before submit"
+            );
+            MachineDescriptor {
+                kind: self.kind.clone(),
+                state_tag: "text".to_string(),
+                input_tag: "prompt".to_string(),
+                description: "test double standing in for the conversation machine".to_string(),
+            }
+        }
+
+        async fn submit(&self, _task: Task, sink: TaskSink) -> Result<(), MachineError> {
+            sink.begin().await.map_err(sink_unavailable)?;
+            sink.finish(
+                TaskState::Completed,
+                TaskOutcome {
+                    output: Some(TaggedJson {
+                        tag: "text".to_string(),
+                        payload: Value::String(self.text.clone()),
+                    }),
+                    error: None,
+                },
+            )
+            .await
+            .map_err(sink_unavailable)
+        }
+
+        async fn cancel(&self, _id: &TaskId) -> Result<(), MachineError> {
+            Ok(())
+        }
+
+        async fn snapshot(&self, id: &TaskId) -> Result<TaskSnapshot, MachineError> {
+            Err(MachineError::NotFound { id: *id })
+        }
+    }
+
+    /// 注入缝替身：一把真锁 + 预置的准入结论。拒绝时不取锁，与契约的
+    /// 「Err(reason) = 忙，零副作用」同形。
+    struct FakeDispatch {
+        lock: Arc<tokio::sync::Mutex<()>>,
+        deny_task: Option<String>,
+        deny_conversation: Option<String>,
+        machine: Arc<dyn Machine>,
+    }
+
+    impl FakeDispatch {
+        fn admitting(lock: Arc<tokio::sync::Mutex<()>>, machine: Arc<dyn Machine>) -> Self {
+            Self {
+                lock,
+                deny_task: None,
+                deny_conversation: None,
+                machine,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ConversationDispatch for FakeDispatch {
+        async fn admit_task(&self) -> Result<TaskAdmission, String> {
+            if let Some(reason) = &self.deny_task {
+                return Err(reason.clone());
+            }
+            Ok(TaskAdmission::new(self.lock.clone().lock_owned().await))
+        }
+
+        async fn admit_conversation(&self) -> Result<ConversationAdmission, String> {
+            if let Some(reason) = &self.deny_conversation {
+                return Err(reason.clone());
+            }
+            let guard = self.lock.clone().lock_owned().await;
+            Ok(ConversationAdmission::new(Arc::clone(&self.machine), guard))
+        }
+    }
+
+    /// 缺省 mode = task，且宿主没有注入缝时执行路径一步不多：回执只多一个字段、
+    /// labels 一个键都不多、任务仍跑在 `agent:@master` 上。
+    ///
+    /// 变异方法：task 模式也插 `dispatch_mode` ⇒ labels 键集断言变红。
+    #[tokio::test]
+    async fn task_mode_is_the_default_and_keeps_the_original_path() {
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let runtime = test_runtime();
+        let hub = Arc::new(WorkspaceHub::with_system_config(Arc::new(test_config())));
+        let dir = tempfile::tempdir().unwrap();
+        hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
+
+        // 走工具层且不带 mode：缺省值、参数解析、回执序列化一起覆盖。
+        let tool = DispatchToWorkspace::new(Arc::downgrade(&hub));
+        let out = tool
+            .call(
+                json!({
+                    "dir": dir.path().display().to_string(),
+                    "prompt": "hi",
+                    "wait": true
+                })
+                .to_string(),
+            )
+            .await
+            .expect("dispatch");
+        let Content::Text(text) = out else {
+            panic!("the receipt is a text payload");
+        };
+        let receipt: Value = serde_json::from_str(&text).expect("the receipt is json");
+
+        let baseline: HashSet<&str> = [
+            "dispatch_id",
+            "task_id",
+            "workspace",
+            "state",
+            "output",
+            "timed_out",
+        ]
+        .into_iter()
+        .collect();
+        let now: HashSet<&str> = receipt
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            now.difference(&baseline).copied().collect::<HashSet<_>>(),
+            HashSet::from(["mode"]),
+            "mode is the only new receipt field"
+        );
+        assert!(
+            baseline.difference(&now).next().is_none(),
+            "no baseline field may disappear: {now:?}"
+        );
+        assert_eq!(receipt["mode"], json!("task"));
+
+        let task_id = TaskId(receipt["task_id"].as_str().unwrap().parse().unwrap());
+        let snapshot = runtime.hub().expect("hub");
+        let snapshot = snapshot.snapshot(&task_id).await.expect("snapshot");
+        assert_eq!(
+            snapshot.kind, "agent:@master",
+            "the default mode still runs on the registered agent machine"
+        );
+        assert_eq!(snapshot.state, TaskState::Completed);
+        assert!(
+            snapshot.state_detail.is_none(),
+            "both modes leave state_detail empty"
+        );
+        assert_eq!(
+            snapshot.labels.keys().cloned().collect::<Vec<_>>(),
+            vec!["origin".to_string()],
+            "task mode adds no label"
+        );
+    }
+
+    /// 宿主没有注入缝（含尚未装配完）：conversation 模式同步报不支持，且零副作用 ——
+    /// 不注册执行体、不留活跃任务。
+    #[tokio::test]
+    async fn conversation_mode_is_rejected_when_the_host_offers_no_seam() {
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let runtime = test_runtime();
+        let hub = WorkspaceHub::with_system_config(Arc::new(test_config()));
+        let dir = tempfile::tempdir().unwrap();
+        hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
+
+        let err = hub
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Conversation,
+                None,
+            )
+            .await
+            .expect_err("a host without the seam cannot run conversation mode");
+        assert!(
+            matches!(err, WorkspaceToolError::InvalidArgument(_)),
+            "an unsupported host is an input error, not a busy workspace: {err}"
+        );
+        assert!(
+            err.to_string().contains("not supported by this host"),
+            "{err}"
+        );
+
+        let task_hub = runtime.hub().expect("hub");
+        assert!(
+            task_hub.active_tasks().is_empty(),
+            "nothing may be submitted"
+        );
+        let probe = build_task(
+            "conversation:@master",
+            "hi",
+            None,
+            "alice",
+            true,
+            DISPATCH_ORIGIN,
+        );
+        assert!(
+            matches!(
+                task_hub.submit("conversation:@master", probe).await,
+                Err(MachineError::UnknownKind { .. })
+            ),
+            "the conversation machine must never be registered"
+        );
+    }
+
+    /// conversation 模式：执行体按 `conversation:@master` 注册、任务带模式标签、
+    /// `agent:@master` 那一格不受影响。
+    #[tokio::test]
+    async fn conversation_mode_registers_its_own_kind_and_labels_the_task() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let machine = Arc::new(ProbedMachine::new(
+            "conversation:@master",
+            Arc::clone(&lock),
+            "from conversation",
+        ));
+        let dispatch = Arc::new(FakeDispatch::admitting(Arc::clone(&lock), machine));
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let runtime = test_runtime();
+        let hub = WorkspaceHub::with_system_config(Arc::new(test_config()));
+        let dir = tempfile::tempdir().unwrap();
+        hub.insert_for_test(
+            dir.path(),
+            fake_handle_with_seam(
+                "alice",
+                agent,
+                runtime.clone(),
+                Some(dispatch),
+                Some(Arc::clone(&lock)),
+            ),
+        );
+
+        let receipt = hub
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Conversation,
+                None,
+            )
+            .await
+            .expect("dispatch");
+        assert_eq!(receipt.mode, "conversation");
+        assert_eq!(receipt.output.as_deref(), Some("from conversation"));
+
+        let task_hub = runtime.hub().expect("hub");
+        let task_id = TaskId(receipt.task_id.parse().expect("task id is a uuid"));
+        let snapshot = task_hub.snapshot(&task_id).await.expect("snapshot");
+        assert_eq!(snapshot.kind, "conversation:@master");
+        assert_eq!(
+            snapshot.labels.get(LABEL_DISPATCH_MODE).map(String::as_str),
+            Some("conversation"),
+            "the observation side must be able to tell the modes apart"
+        );
+        assert!(snapshot.state_detail.is_none());
+
+        let probe = build_task(
+            "agent:@master",
+            "again",
+            None,
+            "alice",
+            true,
+            DISPATCH_ORIGIN,
+        );
+        assert!(
+            task_hub.submit("agent:@master", probe).await.is_ok(),
+            "the agent kind keeps its registration; the two modes never overwrite each other"
+        );
+    }
+
+    /// 准入守卫在宿主回调期间一直被持有，`dispatch` 返回时已经放掉。提前 drop 会把
+    /// 「预检 → 提交」的窗口重新打开，反向排他就漏了。
+    ///
+    /// 两个模式各有一条持锁期内必经的探针：句柄的 `machine_runtime()`（准入之后
+    /// 立刻调用）与会话执行体的 `descriptor()`（提交之前最后一次调进执行体）。
+    ///
+    /// 探针覆盖不到最后一段：`ensure_machine_instance` 之后到 `hub.submit` 返回之间
+    /// 不再有回调进执行体，要在那一格里观测就得在业务代码里加测试钩子 —— 这条用例
+    /// 因此证明的是「宿主回调期间仍持锁 + 返回时已放锁」，不是整段持有期逐点成立。
+    #[tokio::test]
+    async fn the_admission_guard_is_held_at_host_callbacks_and_released_on_return() {
+        for mode in [DispatchMode::Task, DispatchMode::Conversation] {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let machine = Arc::new(ProbedMachine::new(
+                "conversation:@master",
+                Arc::clone(&lock),
+                "done",
+            ));
+            let dispatch = Arc::new(FakeDispatch::admitting(Arc::clone(&lock), machine));
+            let (agent, _provider) = scripted_agent(vec![completed("done")]);
+            let runtime = test_runtime();
+            let hub = WorkspaceHub::with_system_config(Arc::new(test_config()));
+            let dir = tempfile::tempdir().unwrap();
+            hub.insert_for_test(
+                dir.path(),
+                fake_handle_with_seam(
+                    "alice",
+                    agent,
+                    runtime.clone(),
+                    Some(dispatch),
+                    Some(Arc::clone(&lock)),
+                ),
+            );
+
+            hub.dispatch(dir.path(), "hi", false, None, None, mode, None)
+                .await
+                .expect("dispatch");
+            assert!(
+                lock.try_lock().is_ok(),
+                "{} mode must have released the guard by the time dispatch returns",
+                mode.as_str()
+            );
+        }
+    }
+
+    /// 准入拿到之后、提交之前失败（执行体的 `descriptor().kind` 与注册键不一致）：错误
+    /// 必须原样返回，且那把锁已经放掉 —— 守卫被错误路径吞掉，反向排他就会从此永久拒绝
+    /// 该空间的一切派发。
+    ///
+    /// 变异方法：把 `admission` 的可变所有权挪进一个活得比函数久的容器（错误路径不再
+    /// 由栈展开释放）→ 「锁已释放」断言变红。
+    #[tokio::test]
+    async fn a_failing_registration_releases_the_admission_guard() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        // 注册键取自 agent 名，`descriptor().kind` 来自执行体自己：两者不一致时
+        // `ensure_machine_instance` 在提交之前就拒绝。
+        let machine = Arc::new(ProbedMachine::new(
+            "conversation:someone-else",
+            Arc::clone(&lock),
+            "never submitted",
+        ));
+        let dispatch = Arc::new(FakeDispatch::admitting(Arc::clone(&lock), machine));
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let runtime = test_runtime();
+        let hub = WorkspaceHub::with_system_config(Arc::new(test_config()));
+        let dir = tempfile::tempdir().unwrap();
+        hub.insert_for_test(
+            dir.path(),
+            fake_handle_with_seam(
+                "alice",
+                agent,
+                runtime.clone(),
+                Some(dispatch),
+                Some(Arc::clone(&lock)),
+            ),
+        );
+
+        let err = hub
+            .dispatch(
+                dir.path(),
+                "hi",
+                false,
+                None,
+                None,
+                DispatchMode::Conversation,
+                None,
+            )
+            .await
+            .expect_err("an instance whose kind disagrees with its register key must be rejected");
+        match &err {
+            WorkspaceToolError::Runtime(RuntimeError::Register { kind, reason }) => {
+                assert_eq!(kind, "conversation:@master");
+                assert!(reason.contains("conversation:someone-else"), "{reason}");
+            }
+            other => panic!("注册失败必须按运行时错误原样返回: {other}"),
+        }
+        assert!(
+            lock.try_lock().is_ok(),
+            "失败路径必须已经把准入守卫放掉，否则该空间从此再也派发不进来"
+        );
+        assert!(
+            runtime.hub().expect("hub").active_tasks().is_empty(),
+            "失败的派发不得留下任何任务"
+        );
+    }
+
+    /// 忙的判据在宿主侧：core 只把 reason 原样带出去，且此时一个任务都没提交。
+    #[tokio::test]
+    async fn a_busy_workspace_reports_the_blocker_verbatim() {
+        for (mode, reason, denied_task) in [
+            (
+                DispatchMode::Task,
+                "conversation-task: 7d1c9d4e-0000-4000-8000-000000000000",
+                true,
+            ),
+            (
+                DispatchMode::Conversation,
+                "conversation-turn: conv-7",
+                false,
+            ),
+        ] {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let machine = Arc::new(ProbedMachine::new(
+                "conversation:@master",
+                Arc::clone(&lock),
+                "done",
+            ));
+            let dispatch = Arc::new(FakeDispatch {
+                lock: Arc::clone(&lock),
+                deny_task: denied_task.then(|| reason.to_string()),
+                deny_conversation: (!denied_task).then(|| reason.to_string()),
+                machine,
+            });
+            let (agent, _provider) = scripted_agent(vec![completed("done")]);
+            let runtime = test_runtime();
+            let hub = WorkspaceHub::with_system_config(Arc::new(test_config()));
+            let dir = tempfile::tempdir().unwrap();
+            hub.insert_for_test(
+                dir.path(),
+                fake_handle_with_seam(
+                    "alice",
+                    agent,
+                    runtime.clone(),
+                    Some(dispatch),
+                    Some(Arc::clone(&lock)),
+                ),
+            );
+
+            let err = hub
+                .dispatch(dir.path(), "hi", false, None, None, mode, None)
+                .await
+                .expect_err("a busy workspace must be rejected synchronously");
+            match err {
+                WorkspaceToolError::WorkspaceOccupied {
+                    dir: got,
+                    reason: why,
+                } => {
+                    assert_eq!(why, reason, "the blocker text is passed through unchanged");
+                    assert_eq!(
+                        got,
+                        std::fs::canonicalize(dir.path())
+                            .unwrap()
+                            .display()
+                            .to_string()
+                    );
+                }
+                other => panic!("expected WorkspaceOccupied, got {other}"),
+            }
+            assert!(
+                runtime.hub().expect("hub").active_tasks().is_empty(),
+                "a rejected admission submits nothing"
+            );
+            assert!(
+                lock.try_lock().is_ok(),
+                "a rejected admission takes no lock"
+            );
+        }
+    }
+
+    /// 新参数必须出现在 definition 里，且默认值与取值集合与契约一致。
+    #[test]
+    fn dispatch_definition_offers_the_mode_parameter() {
+        let tool = DispatchToWorkspace::new(Weak::new());
+        let mode = &tool.definition().parameters["properties"]["mode"];
+        assert_eq!(mode["enum"], json!(["task", "conversation"]));
+        assert_eq!(mode["default"], json!("task"));
+        let text = mode["description"]
+            .as_str()
+            .expect("the parameter explains itself");
+        assert!(
+            text.contains("Cannot target the space you are currently running in"),
+            "self-targeting is structurally impossible, say so up front: {text}"
+        );
+    }
+
+    /// 非法 mode 在入口就被拒，文案列出允许值：让调用方自己纠正，不靠猜。
+    #[test]
+    fn an_unknown_mode_lists_the_allowed_values() {
+        assert_eq!(DispatchMode::default(), DispatchMode::Task);
+        assert_eq!(DispatchMode::default().as_str(), "task");
+        assert_eq!(DispatchMode::Conversation.as_str(), "conversation");
+        assert_eq!(DispatchMode::parse("task").unwrap(), DispatchMode::Task);
+        assert_eq!(
+            DispatchMode::parse("conversation").unwrap(),
+            DispatchMode::Conversation
+        );
+
+        let err = DispatchMode::parse("Conversation").expect_err("the value is case sensitive");
+        let text = err.to_string();
+        assert!(text.contains("Conversation"), "{text}");
+        assert!(text.contains("\"task\""), "{text}");
+        assert!(text.contains("\"conversation\""), "{text}");
+    }
+
+    /// 老回执（没有 `mode` 字段）读出来就是 task 模式：观察侧跨版本不炸。
+    #[test]
+    fn a_receipt_without_mode_reads_as_task() {
+        let receipt: DispatchReceipt = serde_json::from_str(
+            r#"{"dispatch_id":"d","task_id":"t","workspace":"w","state":"submitted","output":null,"timed_out":false}"#,
+        )
+        .expect("an old receipt still parses");
+        assert_eq!(receipt.mode, "task");
     }
 }

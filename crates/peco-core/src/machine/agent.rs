@@ -39,7 +39,7 @@ pub(crate) const ARTIFACT_DECL_TAG: &str = "artifact_decl";
 
 /// 单任务可上浮的声明数上限：声明数本身无上界，跑飞的子 agent 输出上万行会把
 /// 每个任务的快照撑大、每条各推一次 seq。
-const MAX_ARTIFACTS_PER_TASK: usize = 64;
+pub const MAX_ARTIFACTS_PER_TASK: usize = 64;
 
 /// `AgentMachine` 的装配参数。
 pub struct AgentMachineConfig {
@@ -302,7 +302,7 @@ async fn drive(
                         ));
                     }
                     Some(LooperEvent::TurnComplete { outcome, .. }) => {
-                        break Some(from_turn(outcome));
+                        break Some(verdict_of_turn(outcome));
                     }
                     Some(LooperEvent::Shutdown { reason, .. }) => {
                         break Some(error_verdict(TaskState::Failed, "looper_shutdown", reason));
@@ -483,7 +483,10 @@ fn parse_prompt(input: &TaggedJson) -> Result<String, MachineError> {
 
 /// 一条声明整条覆盖同 id 的已有值（`append: false`）：`append: true` 只接受字符串
 /// payload，对象会被 Hub 按非法转移拒掉，而调用点是尽力而为，产物会静默消失。
-fn artifact_from_decl(decl: &crate::artifacts::ArtifactDecl) -> Option<Artifact> {
+///
+/// 公开是给别的执行体复用同一条映射：产物 id / tag / payload 的形状只有一份，
+/// 两处各拼一次必然漂移成「台账里点得开、inspect 里打不开」。
+pub fn artifact_from_decl(decl: &crate::artifacts::ArtifactDecl) -> Option<Artifact> {
     if decl.path.is_empty() {
         // 多条空 path 会塌成同一条产物，各自覆盖对方。
         warn!("artifact declaration without a path is dropped");
@@ -517,7 +520,10 @@ fn session_description(prompt: &str) -> String {
 
 /// `TurnComplete` 是唯一可信的终态来源：`Failed{Cancelled}` 是取消落地的正规路径，
 /// 语义上属 `Canceled` 而不是 `Failed`。
-fn from_turn(outcome: TurnOutcome) -> (TaskState, TaskOutcome) {
+///
+/// 公开是给别的执行体复用同一张映射表：失败成因的 `error.kind` 词表只有一份，
+/// 两处各写一张必然漂移。`failure_verdict` 仍是本文件私有的实现细节。
+pub fn verdict_of_turn(outcome: TurnOutcome) -> (TaskState, TaskOutcome) {
     match outcome {
         TurnOutcome::Success { text } => (
             TaskState::Completed,

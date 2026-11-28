@@ -592,6 +592,7 @@ mod tests {
             state: "submitted".to_string(),
             output: None,
             timed_out: false,
+            mode: "task".to_string(),
         }
     }
 
@@ -911,6 +912,7 @@ mod tests {
             state: "submitted".to_string(),
             output: None,
             timed_out: false,
+            mode: "task".to_string(),
         };
         hook.on_after_tool(
             0,
@@ -927,6 +929,7 @@ mod tests {
             state: "submitted".to_string(),
             output: None,
             timed_out: false,
+            mode: "task".to_string(),
         };
         hook.on_after_tool(
             0,
@@ -1197,6 +1200,7 @@ mod tests {
             state: "submitted".to_string(),
             output: None,
             timed_out: false,
+            mode: "task".to_string(),
         };
         assert!(
             plan_watches(

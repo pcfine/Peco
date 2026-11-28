@@ -139,6 +139,16 @@ impl Applied {
     };
 }
 
+/// 活跃表的一行：只含非终态任务的身份与路由键。
+///
+/// 观察面（`snapshot` / `list`）回答不了「现在有没有东西在跑」：`list` 的数据源是
+/// 活跃槽 ∪ Store，而 Store 装着全部历史任务。本类型只服务这个问题。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTask {
+    pub id: TaskId,
+    pub kind: String,
+}
+
 impl TaskHub {
     pub fn new(config: HubConfig, store: Arc<dyn TaskStore>) -> Arc<TaskHub> {
         let (store_tx, store_rx) = mpsc::unbounded_channel();
@@ -395,6 +405,25 @@ impl TaskHub {
             }
         });
         Ok(())
+    }
+
+    /// 活跃表的只读快照：只含非终态任务（进终态即摘除，见 `active` 字段注释）。
+    ///
+    /// 不查 Store、不建槽：临界区内只有一次遍历 + 克隆，代价随在跑任务数而不是
+    /// 进程寿命增长。
+    pub fn active_tasks(&self) -> Vec<ActiveTask> {
+        let Ok(active) = self.inner.active.lock() else {
+            // 中毒说明有 panic 打破了 Hub 的不变量，与扫描的同类分支一样跳过这一轮。
+            warn!("active table lock poisoned; reporting no active tasks");
+            return Vec::new();
+        };
+        active
+            .iter()
+            .map(|(id, meta)| ActiveTask {
+                id: *id,
+                kind: meta.kind.clone(),
+            })
+            .collect()
     }
 
     /// 活跃槽 ∪ Store：活跃槽是权威，Store 可能还停在更早的状态，故先取活跃槽。
@@ -1044,6 +1073,42 @@ mod tests {
             }
         }
         (first, updates, lagged)
+    }
+
+    /// 活跃表与非终态必须一一对应：终态任务仍在 `list` 里（槽不摘除、Store 记全部
+    /// 历史），故这条断言不能靠 `list` 通过 —— 那正是本读取器存在的理由。
+    #[tokio::test]
+    async fn active_tasks_lists_exactly_the_non_terminal_tasks() {
+        let hub = TaskHub::new(test_config(), Arc::new(InMemoryStore::new()));
+        let gate = Arc::new(Notify::new());
+        hub.register(Arc::new(ScriptedMachine::new("gated", Arc::clone(&gate))))
+            .expect("register the gated machine");
+
+        assert!(hub.active_tasks().is_empty(), "a fresh hub runs nothing");
+
+        let id = hub.submit("gated", task("hello")).await.expect("submit");
+        let active = hub.active_tasks();
+        assert_eq!(active.len(), 1, "the submitted task is still running");
+        assert_eq!(active[0].id, id);
+        assert_eq!(active[0].kind, "gated");
+
+        gate.notify_one();
+        wait_until(&hub, &id, "the task reaches a terminal state", |snapshot| {
+            snapshot.state.is_terminal()
+        })
+        .await;
+        // 摘除活跃条目发生在槽锁之外，与快照可见终态之间有一段极短的窗口。
+        let deadline = Instant::now() + OVERALL_TIMEOUT;
+        while !hub.active_tasks().is_empty() {
+            assert!(Instant::now() < deadline, "the terminal task stayed active");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(
+            hub.list(&no_filter()).await.expect("list"),
+            vec![id],
+            "the terminal slot stays visible through `list`"
+        );
     }
 
     /// 终态归属只能看 `Update`：快照没有 `origin`，把归属判据落在快照上等于不判。

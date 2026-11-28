@@ -15,6 +15,15 @@ use super::store::InMemoryStore;
 /// 共处一个 Hub 而不撞 `register` 的重复拒绝。
 pub(crate) const AGENT_KIND_PREFIX: &str = "agent:";
 
+/// 会话模式执行体的 `kind` 前缀：与 `agent:` 分开，两种模式的注册互不覆盖。
+///
+/// 取消按 `ActiveMeta.kind` 现查注册表，共用 kind 的任何一次重装都会打断在飞
+/// 任务的取消转发，故会话执行体必须有自己的一格。
+///
+/// 公开是给宿主侧的执行体拼自己的 `kind`：手写字面量等于把路由键复制一份，
+/// 前缀一改就是「注册到一个没人用的键上」。
+pub const CONVERSATION_KIND_PREFIX: &str = "conversation:";
+
 /// 名字长度上界：`kind` 由名字派生，故这条同时约束路由键的长度。
 pub(crate) const MAX_AGENT_NAME_BYTES: usize = 64;
 
@@ -183,6 +192,43 @@ impl MachineRuntime {
         Ok(kind)
     }
 
+    /// 按 `conversation:<name>` 注册/替换一个现成 machine，返回注册用的 `kind`。
+    ///
+    /// 与 [`ensure_machine`](Self::ensure_machine) 的差别是执行体由调用方提供：
+    /// 会话模式的执行体是一轮桥接到空间会话的对话，core 无从装配。因此这里不加载
+    /// agent、不写 agent 索引表 —— 那张表按 `Arc<Agent>` 判重，这里没有 agent。
+    ///
+    /// 不另存「已注册实例」表：Hub 的注册表就是唯一真源，重复注册由 `register`
+    /// 拒绝、由 `replace` 覆盖。
+    pub fn ensure_machine_instance(
+        &self,
+        name: &str,
+        machine: Arc<dyn Machine>,
+    ) -> Result<String, RuntimeError> {
+        let kind = format!("{CONVERSATION_KIND_PREFIX}{name}");
+        let described = machine.descriptor().kind;
+        if described != kind {
+            // 注册键取自 name，而 Hub 的路由键取自 descriptor：不一致就会注册到
+            // 一个没人会用的键上，提交时才报 UnknownKind，错误点离原因很远。
+            return Err(RuntimeError::Register {
+                kind,
+                reason: format!("machine descriptor kind mismatch: {described}"),
+            });
+        }
+        // Hub 先于注册：没有 runtime 时不必走到 replace 才发现。
+        let hub = self.hub()?;
+        match hub.register(Arc::clone(&machine)) {
+            Ok(()) => {}
+            // 已注册：会话执行体是一次性实例，相邻两次派发之间必须换掉上一个。
+            Err(MachineError::Illegal { .. }) => {
+                hub.replace(&kind, machine)
+                    .map_err(|err| register_error(&kind, err))?;
+            }
+            Err(err) => return Err(register_error(&kind, err)),
+        }
+        Ok(kind)
+    }
+
     fn kind_for(name: &str) -> String {
         format!("{AGENT_KIND_PREFIX}{name}")
     }
@@ -246,7 +292,10 @@ mod tests {
     use crate::agent::test_support::{
         StaticTool, completed, scripted_agent, scripted_agent_with_tools, tool_call_response,
     };
-    use crate::machine::model::{TaggedJson, Task, TaskContext, TaskId, TaskSource};
+    use crate::machine::model::{
+        TaggedJson, Task, TaskContext, TaskId, TaskOutcome, TaskSnapshot, TaskSource,
+    };
+    use crate::machine::{MachineDescriptor, SinkError, TaskSink, TaskState};
     use crate::tools::Content;
 
     fn test_config() -> HubConfig {
@@ -473,6 +522,122 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec!["noop".to_string()],
             "the injected hook must be invoked by the machine's looper"
+        );
+    }
+
+    /// 会话执行体替身：接单即交付一段固定文本（用来分辨新旧实例）。
+    struct TextMachine {
+        kind: String,
+        text: String,
+    }
+
+    fn conversation_kind() -> String {
+        format!("{CONVERSATION_KIND_PREFIX}@master")
+    }
+
+    fn text_machine(text: &str) -> Arc<dyn Machine> {
+        Arc::new(TextMachine {
+            kind: conversation_kind(),
+            text: text.to_string(),
+        })
+    }
+
+    #[async_trait::async_trait]
+    impl Machine for TextMachine {
+        fn descriptor(&self) -> MachineDescriptor {
+            MachineDescriptor {
+                kind: self.kind.clone(),
+                state_tag: "text".to_string(),
+                input_tag: "prompt".to_string(),
+                description: "test double for the conversation machine".to_string(),
+            }
+        }
+
+        async fn submit(&self, _task: Task, sink: TaskSink) -> Result<(), MachineError> {
+            sink.begin().await.map_err(sink_unavailable)?;
+            sink.finish(
+                TaskState::Completed,
+                TaskOutcome {
+                    output: Some(TaggedJson {
+                        tag: "text".to_string(),
+                        payload: serde_json::Value::String(self.text.clone()),
+                    }),
+                    error: None,
+                },
+            )
+            .await
+            .map_err(sink_unavailable)
+        }
+
+        async fn cancel(&self, _id: &TaskId) -> Result<(), MachineError> {
+            Ok(())
+        }
+
+        async fn snapshot(&self, id: &TaskId) -> Result<TaskSnapshot, MachineError> {
+            Err(MachineError::NotFound { id: *id })
+        }
+    }
+
+    fn sink_unavailable(err: SinkError) -> MachineError {
+        MachineError::Unavailable {
+            reason: err.to_string(),
+        }
+    }
+
+    /// 会话执行体按独立 kind 注册/替换：重复注册换掉实例，`agent:<name>` 那一格
+    /// 不受任何影响 —— 取消按 kind 现查，共用的 kind 会打断在飞任务的取消转发。
+    #[tokio::test]
+    async fn instance_registration_uses_its_own_kind_and_never_touches_the_agent_kind() {
+        let runtime = Arc::new(MachineRuntime::with_hub_config(test_config()));
+        // 两轮剧本：替换会话执行体前后各跑一轮，证明两次都跑在 agent machine 上。
+        let (agent, _provider) = scripted_agent(vec![completed("done"), completed("again")]);
+        let agent_kind = runtime
+            .ensure_machine_named("@master", || Ok(Arc::clone(&agent)))
+            .expect("register the agent machine");
+        assert_eq!(agent_kind, "agent:@master");
+
+        let kind = runtime
+            .ensure_machine_instance("@master", text_machine("old"))
+            .expect("the first registration succeeds");
+        assert_eq!(kind, conversation_kind());
+        assert_eq!(run_once(&runtime, &kind).await, "old");
+        assert_eq!(run_once(&runtime, &agent_kind).await, "done");
+
+        // 换一份执行体：相邻两次派发之间替换是常态。
+        assert_eq!(
+            runtime
+                .ensure_machine_instance("@master", text_machine("new"))
+                .expect("a fresh instance replaces the previous one"),
+            kind,
+            "the kind is derived from the name, so it must not change on replace"
+        );
+        assert_eq!(
+            run_once(&runtime, &kind).await,
+            "new",
+            "the submitted task must run on the freshly registered instance"
+        );
+        assert_eq!(
+            run_once(&runtime, &agent_kind).await,
+            "again",
+            "replacing the conversation instance must not disturb the agent machine"
+        );
+    }
+
+    /// 注册键与描述符不一致一律拒绝：否则会注册到一个没人会用的 key 上，
+    /// 提交时才报 UnknownKind，错误点离原因很远。
+    #[tokio::test]
+    async fn an_instance_whose_kind_disagrees_with_its_name_is_rejected() {
+        let runtime = MachineRuntime::with_hub_config(test_config());
+        let machine: Arc<dyn Machine> = Arc::new(TextMachine {
+            kind: "conversation:someone-else".to_string(),
+            text: "x".to_string(),
+        });
+        let err = runtime
+            .ensure_machine_instance("@master", machine)
+            .expect_err("a mismatched descriptor must not register");
+        assert!(
+            matches!(err, RuntimeError::Register { .. }),
+            "register failures carry the kind: {err}"
         );
     }
 
