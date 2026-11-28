@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use peco_daemon::boot;
-use peco_daemon::chat::{ChatActiveRuns, RunLimits};
+use peco_daemon::chat::ChatActiveRuns;
 use peco_daemon::config::{self, DaemonConfig};
 use peco_daemon::db;
 use peco_daemon::error::DaemonError;
@@ -123,12 +123,16 @@ async fn run() -> Result<(), DaemonError> {
     let shutdown = Shutdown::new();
     let wake = Arc::new(WakePump::new(pool.clone(), peco.clone(), shutdown.clone()));
     let tasks = Arc::new(TaskObserver::new(pool.clone(), wake.clone()));
+    // chat 轮的活跃控制表先于宿主建出：它无依赖，而宿主必须跨全部空间句柄只持
+    // 一份 —— 挂在句柄上意味着重开一次空间就换了一份「谁在跑」。
+    let chat_runs = Arc::new(ChatActiveRuns::new());
     let env = Arc::new(SpaceEnv::new(
         &config,
         pool.clone(),
         (*system_config).clone(),
         peco,
         tasks.clone(),
+        chat_runs.clone(),
     ));
 
     // 进程内唯一实例表：工具经 `workspace_hub()` 复用同一份 opener 与实例。
@@ -169,9 +173,12 @@ async fn run() -> Result<(), DaemonError> {
 
     // 资源模块经这一个适配层取实例：Hub 仍是唯一真源，注册表只做 ws_id → 目录。
     let spaces = Arc::new(SpaceRegistry::new(hub.clone(), env.clone()));
-    let chat_runs = Arc::new(ChatActiveRuns::new());
-    // 轮级上限只有这一份来源：`AppState` 与两个起轮入口（投递端、调度器）都拿它。
-    let run_limits = RunLimits::default();
+    // 立刻注入：这是宿主唯一一条晚绑定依赖，`bootstrap_peco` 打开的句柄此后不再
+    // 重建，晚一步它就没有通路拿到实例表了。
+    env.attach_space_registry(&spaces);
+    // 轮级上限只有这一份来源：`AppState` 与两个起轮入口（投递端、调度器）都拿它，
+    // 各处自建一份会让「上限长于投递超时」这类不变式各自成立而互相矛盾。
+    let run_limits = env.run_limits;
     // 投递端在这里才拿到 `SpaceRegistry` 与 `SpaceEnv`：泵必须早于观察者存在，
     // 故只能晚绑定（`OnceLock`），否则 `pump ↔ AppState` 会成 Arc 环。
     // 定时任务的通知走同一份投递端：落点固定是 Peco 空间的 `@master` 会话。

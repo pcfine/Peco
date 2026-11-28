@@ -138,6 +138,7 @@ pub async fn new_env(teams: &[&str]) -> TestEnv {
         system_config.clone(),
         peco,
         tasks.clone(),
+        Arc::new(ChatActiveRuns::new()),
     ));
     let daemon_opener = Arc::new(DaemonOpener::new(env.clone()));
     let opener = Arc::new(CountingOpener::new(daemon_opener));
@@ -263,6 +264,7 @@ impl TestEnv {
             system_config,
             peco,
             self.tasks.clone(),
+            Arc::new(ChatActiveRuns::new()),
         ));
         env.attach_hub(&self.hub);
         env

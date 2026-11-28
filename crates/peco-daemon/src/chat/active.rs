@@ -194,6 +194,8 @@ impl ChatActiveRuns {
         let (tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let feed = Arc::new(TurnFeed::new(conversation_id.to_string()));
+        // 代次随帧流一起交给起轮的一方：任务侧取消按它比对，只杀自己那一轮。
+        feed.set_run_token(token);
         let pulse = Arc::new(RunPulse::new());
         map.insert(
             conversation_id.to_string(),
@@ -214,6 +216,17 @@ impl ChatActiveRuns {
             feed,
             pulse,
         }
+    }
+
+    /// 只取消该会话里注册代次为 `token` 的那一轮；代次不匹配是 no-op（返回 `false`）。
+    ///
+    /// 锁内比对再投递：本任务的 run 已终态、用户新轮已经注册时，凭旧代次取消不得
+    /// 误杀用户那一轮。
+    pub fn cancel_generation(&self, conversation_id: &str, token: u64) -> bool {
+        let map = self.inner.lock().unwrap();
+        map.get(conversation_id)
+            .filter(|entry| entry.token == token)
+            .is_some_and(|entry| entry.tx.try_send(ChatControl::Cancel).is_ok())
     }
 
     /// 请求暂停；`false` 表示该会话当前无在途运行（或控制通道已关闭）。
@@ -491,6 +504,49 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), reg.pulse.touched())
             .await
             .expect("先前的 touch 必须能被等到");
+    }
+
+    /// 按代次取消只落在自己那一代上：同会话的下一轮是另一个代次，凭旧凭据取消不得
+    /// 碰到它。
+    ///
+    /// 变异方法：去掉 `entry.token == token` 的比对 → 第二条「旧代次 no-op」变红，
+    /// 用户那一轮会被上一代的任务取消掉。
+    #[tokio::test]
+    async fn cancel_generation_only_reaches_the_matching_generation() {
+        let registry = ChatActiveRuns::new();
+        let mut run = registry.try_register("c1").expect("空闲会话可注册");
+        let token = run.guard.token;
+
+        assert!(
+            !registry.cancel_generation("c2", token),
+            "别的会话不得被这一代命中"
+        );
+        assert!(
+            !registry.cancel_generation("c1", token + 1),
+            "代次不匹配是 no-op"
+        );
+        assert!(run.control_rx.try_recv().is_err(), "no-op 不得投递任何命令");
+
+        assert!(
+            registry.cancel_generation("c1", token),
+            "命中的代次收到取消"
+        );
+        assert_eq!(run.control_rx.recv().await, Some(ChatControl::Cancel));
+
+        // 这一轮结束后用户起了新的一轮：旧代次彻底失效。
+        drop(run);
+        let mut next = registry.try_register("c1").expect("前一轮结束后可再注册");
+        assert!(
+            !registry.cancel_generation("c1", token),
+            "旧代次不得碰新条目"
+        );
+        assert!(next.control_rx.try_recv().is_err());
+        assert_ne!(next.guard.token, token, "新一代必须是另一个代次");
+        assert!(
+            registry.cancel_generation("c1", next.guard.token),
+            "新条目自己的代次能命中它"
+        );
+        assert_eq!(next.control_rx.recv().await, Some(ChatControl::Cancel));
     }
 
     #[tokio::test]

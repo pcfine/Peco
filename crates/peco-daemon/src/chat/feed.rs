@@ -11,18 +11,22 @@
 // * I2 终态（`done` 已发布）之后 `attach` 返回 `None` —— 调用方据此回 204，
 //   「历史已是权威」于是有了确定信号；
 // * I3 `attach` 先 `subscribe` 再取快照（同一把锁内）。反过来会丢掉「取快照
-//   之后、订阅之前」发布的帧：既不在快照里，也不在流里。
+//   之后、订阅之前」发布的帧：既不在快照里，也不在流里；
+// * I4 `finish()` 是 `finished` 的唯一置位点，且置位前保证 `outcome` 已有值 ——
+//   等终态的读者拿到 `finished()` 之后读到的一定是终态结果。
 //
 // 快照是「显示的权威」，`messages` 表是「历史的权威」；两者只在 `done` 之后
 // 交接 —— 落库严格早于 `done`，见 `chat::run` 的收尾顺序。
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::response::sse::Event;
 use futures::stream::Stream;
+use peco_core::agent::TurnFailureReason;
 use serde::Serialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::warn;
 
 use super::sse::{ChatSseEvent, UsageData};
@@ -31,18 +35,60 @@ use super::sse::{ChatSseEvent, UsageData};
 /// [`frame_stream`] 补发一帧新快照（不重放旧帧）。
 const FEED_CAPACITY: usize = 256;
 
+/// `finish()` 在终态结果缺失时补的原因：走到那里说明 looper 连终态事件都没发出来，
+/// 而这一轮已经不可能再有结果了 —— 保留一个可区分的成因比静默 `None` 好排查。
+const LOOPER_CLOSED_WITHOUT_OUTCOME: &str = "looper closed without terminal event";
+
+/// 一轮的终态结果。
+///
+/// 名字是 `FeedOutcome` 而不是 `TurnOutcome`：[`peco_core::agent`] 已有同名类型，
+/// 聊天链路里两处都在用，同名会撞。
+#[derive(Clone, Debug)]
+pub(crate) enum FeedOutcome {
+    Completed {
+        text: String,
+    },
+    Cancelled {
+        cause: CancelCause,
+    },
+    /// core 的失败原因原样带过来：从英文文案反解成因是禁止的（文案会演进）。
+    Failed {
+        reason: TurnFailureReason,
+    },
+}
+
+/// 取消的成因。looper 只知道「被取消」，是谁取消的只有这一侧知道。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelCause {
+    User,
+    /// 轮级上限到点。
+    Cap,
+    /// 停机。
+    Shutdown,
+}
+
 /// 一轮对话的出口：有没有订阅者是 feed 内部的事。
 pub(crate) struct TurnFeed {
     /// 锁内只有内存操作 —— 不 await、不 IO，故用 `std::sync::Mutex`。
     inner: Mutex<FeedState>,
     tx: broadcast::Sender<Arc<Frame>>,
+    /// [`TurnFeed::finished`] 的等待原语。用值语义的 `watch` 而不是 `Notify`：
+    /// 先置位后等待的读者也必须立刻返回（`Notify` 会把那次通知丢掉）。
+    settled: watch::Sender<bool>,
+    /// 本轮的注册代次。注册表建 feed 时写入一次，此后只读：任务侧取消靠它分辨
+    /// 「我这一轮」与同会话的下一轮，旧代次不得误杀新轮。未注册的 feed 恒为 0。
+    run_token: AtomicU64,
 }
 
 struct FeedState {
     /// 这一轮此刻的样子；`seq` 是已经发布出去的最后一帧序号。
     snapshot: TurnSnapshot,
     /// 终态帧（`done`）已发布 —— 此后不再接受订阅。
+    done_published: bool,
+    /// [`TurnFeed::finish`] 已跑过 —— 终态收敛完成，此后 `outcome` 必为 `Some`。
     finished: bool,
+    /// 终态结果；`finished` 之前可能已经有值（记录早于收尾守卫的兜底）。
+    outcome: Option<FeedOutcome>,
 }
 
 /// 一帧：分配的序号 + 事件载荷。订阅端据此给 SSE 帧加 `id:`。
@@ -62,7 +108,7 @@ pub struct TurnSnapshot {
     /// 本快照已覆盖到的最后一帧序号；客户端丢弃 `id <= seq` 的后续帧。
     pub(crate) seq: u64,
     pub(crate) phase: Phase,
-    /// 这一轮的在途受众；唤醒轮没有可暂停的入口（没有客户端能 Resume）。
+    /// 这一轮的在途受众：前端据此决定暂停按钮有没有对象。
     pub(crate) audience: Audience,
     /// 本轮**已产出**的 assistant 正文（不是历史库存量）。
     pub(crate) text: String,
@@ -92,6 +138,8 @@ pub enum Phase {
 pub enum Audience {
     Live,
     Headless,
+    /// 派发进会话的一轮：有客户端能暂停，但没有用户手打的首轮标题。
+    Dispatch,
 }
 
 /// 工具卡状态。
@@ -132,6 +180,9 @@ pub(crate) struct LiveFrames {
     pub(crate) feed: Arc<TurnFeed>,
     pub(crate) rx: broadcast::Receiver<Arc<Frame>>,
     pub(crate) snapshot: TurnSnapshot,
+    /// 本轮的注册代次（见 [`TurnFeed::set_run_token`]）：起轮的一方按它给「只取消
+    /// 自己这一轮」留凭据，订阅已有轮的读者不发起取消，因此不必关心它。
+    pub(crate) run_token: u64,
 }
 
 impl TurnFeed {
@@ -154,10 +205,19 @@ impl TurnFeed {
                         output_tokens: 0,
                     },
                 },
+                done_published: false,
                 finished: false,
+                outcome: None,
             }),
             tx,
+            settled: watch::Sender::new(false),
+            run_token: AtomicU64::new(0),
         }
+    }
+
+    /// 写入本轮的注册代次。只在注册表刚建好 feed、还没交给任何读者时调用。
+    pub(crate) fn set_run_token(&self, token: u64) {
+        self.run_token.store(token, Ordering::Relaxed);
     }
 
     pub(crate) fn conversation_id(&self) -> String {
@@ -190,10 +250,10 @@ impl TurnFeed {
         self.lock().snapshot.phase = Phase::Cancelling;
     }
 
-    /// 标记这一轮是唤醒轮（无客户端）。必须在 [`Self::start`] 之前调用：
-    /// 快照随起始订阅端一并取出，此后再改就赶不上首帧了。
-    pub(crate) fn mark_headless(&self) {
-        self.lock().snapshot.audience = Audience::Headless;
+    /// 标记这一轮的在途受众。必须在 [`Self::start`] 之前调用：快照随起始订阅端
+    /// 一并取出，此后再改就赶不上首帧了。
+    pub(crate) fn mark_audience(&self, audience: Audience) {
+        self.lock().snapshot.audience = audience;
     }
 
     /// 起始订阅端：feed 刚建、还没有任何帧时用（`chat::run` 在 spawn 之前调用）。
@@ -206,6 +266,7 @@ impl TurnFeed {
             feed: Arc::clone(self),
             rx,
             snapshot,
+            run_token: self.run_token.load(Ordering::Relaxed),
         }
     }
 
@@ -216,7 +277,7 @@ impl TurnFeed {
         let rx = self.tx.subscribe();
         let snapshot = {
             let state = self.lock();
-            if state.finished {
+            if state.done_published {
                 return None;
             }
             state.snapshot.clone()
@@ -225,6 +286,7 @@ impl TurnFeed {
             feed: Arc::clone(self),
             rx,
             snapshot,
+            run_token: self.run_token.load(Ordering::Relaxed),
         })
     }
 
@@ -233,25 +295,63 @@ impl TurnFeed {
         self.lock().snapshot.clone()
     }
 
-    /// 保证 feed 已进入终态：已发过 `done` 就什么都不做，否则补一条。
+    /// 记录本轮终态。必须早于 [`Self::finish`]；重复调用保留第一次（先到者胜：
+    /// 收尾路径可能各自记一次）。
+    pub(crate) fn record_outcome(&self, outcome: FeedOutcome) {
+        let mut state = self.lock();
+        if state.outcome.is_none() {
+            state.outcome = Some(outcome);
+        }
+    }
+
+    /// 本轮终态结果。`finished` 之前恒 `None`（收尾之前记下的那一份不外露）—— 判
+    /// 「还没结束」只许看 [`Self::finished`]，不许多这一个 `None` 当信号。
+    pub(crate) fn outcome(&self) -> Option<FeedOutcome> {
+        let state = self.lock();
+        state.finished.then(|| state.outcome.clone()).flatten()
+    }
+
+    /// 等终态：返回后 [`Self::outcome`] 必为 `Some`（见 I4）。
+    pub(crate) async fn finished(&self) {
+        let mut settled = self.settled.subscribe();
+        let _ = settled.wait_for(|settled| *settled).await;
+    }
+
+    /// 保证 feed 已进入终态：补发 `done`、补齐终态结果、置位 `finished` 并唤醒读者。
+    /// 已置位则整体 no-op。
     ///
     /// 供任务收尾的 Drop 守卫调用（不能 await），覆盖「早退与 panic 展开跳过
-    /// 循环末尾收尾」的路径 —— 否则订阅者会一直等一个永远不来的 `done`。
+    /// 循环末尾收尾」的路径 —— 否则读者会一直等一个永远不来的终态。
+    ///
+    /// 「查 + 置位」跨两次取锁，只在单一所有者（收尾守卫）调用时成立；读者拿到的
+    /// 结果不受影响：晚到的读者看到的是已置位的值。
     pub(crate) fn finish(&self) {
         if self.lock().finished {
             return;
         }
-        let (usage, conversation_id) = {
-            let state = self.lock();
-            (
-                state.snapshot.usage.clone(),
-                state.snapshot.conversation_id.clone(),
-            )
-        };
-        self.publish(ChatSseEvent::Done {
-            usage,
-            conversation_id,
-        });
+        if !self.lock().done_published {
+            let (usage, conversation_id) = {
+                let state = self.lock();
+                (
+                    state.snapshot.usage.clone(),
+                    state.snapshot.conversation_id.clone(),
+                )
+            };
+            self.publish(ChatSseEvent::Done {
+                usage,
+                conversation_id,
+            });
+        }
+        {
+            let mut state = self.lock();
+            if state.outcome.is_none() {
+                state.outcome = Some(FeedOutcome::Failed {
+                    reason: TurnFailureReason::Other(LOOPER_CLOSED_WITHOUT_OUTCOME.to_string()),
+                });
+            }
+            state.finished = true;
+        }
+        self.settled.send_replace(true);
     }
 
     fn lock(&self) -> MutexGuard<'_, FeedState> {
@@ -331,7 +431,7 @@ impl FeedState {
             }
             // 取消的收尾在即：阶段交回 running，由紧随其后的 `done` 结束这一轮。
             ChatSseEvent::Error { .. } => snapshot.phase = Phase::Running,
-            ChatSseEvent::Done { .. } => self.finished = true,
+            ChatSseEvent::Done { .. } => self.done_published = true,
             // 其余帧不改变「这一轮的样子」。
             ChatSseEvent::TurnComplete { .. }
             | ChatSseEvent::ContextCompacted { .. }
@@ -358,7 +458,12 @@ pub(crate) fn frame_stream(
         |state| async move {
             let state = state?;
             match state {
-                Cursor::Snapshot(LiveFrames { feed, rx, snapshot }, shutdown) => Some((
+                Cursor::Snapshot(
+                    LiveFrames {
+                        feed, rx, snapshot, ..
+                    },
+                    shutdown,
+                ) => Some((
                     Ok(to_wire(snapshot.seq, &ChatSseEvent::TurnSnapshot(snapshot))),
                     Some(Cursor::Live { feed, rx, shutdown }),
                 )),
@@ -420,6 +525,7 @@ fn to_wire(seq: u64, event: &ChatSseEvent) -> Event {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
 
     use futures::StreamExt;
     use serde_json::Value;
@@ -745,19 +851,198 @@ mod tests {
 
     /// 受众随快照下发：前端据此决定是否给这一轮显示暂停按钮。
     ///
-    /// 变异方法：`mark_headless` 改成写别的字段（或不写）→ 第二条断言恒为 `live`。
+    /// 变异方法：`mark_audience` 改成写别的字段（或不写）→ 后面两条断言恒为 `live`。
     #[test]
     fn the_snapshot_reports_the_audience() {
         let feed = TurnFeed::new("conv-1".to_string());
         let snapshot = serde_json::to_value(feed.snapshot()).expect("快照必须可序列化");
         assert_eq!(snapshot["audience"], "live", "HTTP 入口的轮默认 live");
 
-        feed.mark_headless();
+        feed.mark_audience(Audience::Headless);
         let snapshot = serde_json::to_value(feed.snapshot()).expect("快照必须可序列化");
         assert_eq!(
             snapshot["audience"], "headless",
             "唤醒轮没有客户端能 Resume，必须自报 headless"
         );
+
+        feed.mark_audience(Audience::Dispatch);
+        let snapshot = serde_json::to_value(feed.snapshot()).expect("快照必须可序列化");
+        assert_eq!(
+            snapshot["audience"], "dispatch",
+            "派发进会话的那一轮有客户端能暂停，wire 值必须与另两个受众分得开"
+        );
+    }
+
+    /// 终态结果只在 `finish()` 置位之后对外可见；置位之后读者拿到的一定是记录的
+    /// 那一份 —— 四种终态逐条过。
+    ///
+    /// 变异方法：`finish()` 不置位 `finished`（或 `outcome` 不落盘）→ 超时断言、
+    /// `expect` 与逐变体比较至少一条变红。
+    #[tokio::test]
+    async fn a_settled_turn_exposes_the_recorded_outcome() {
+        let recorded = [
+            FeedOutcome::Completed {
+                text: "答".to_string(),
+            },
+            FeedOutcome::Cancelled {
+                cause: CancelCause::User,
+            },
+            FeedOutcome::Cancelled {
+                cause: CancelCause::Cap,
+            },
+            FeedOutcome::Cancelled {
+                cause: CancelCause::Shutdown,
+            },
+            FeedOutcome::Failed {
+                reason: TurnFailureReason::RateLimited {
+                    attempts: 2,
+                    message: "429".to_string(),
+                },
+            },
+        ];
+
+        for expected in recorded {
+            let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+            feed.record_outcome(expected.clone());
+            assert!(
+                feed.outcome().is_none(),
+                "收尾之前不对外可见：判「还没结束」只看 finished()"
+            );
+
+            feed.finish();
+            tokio::time::timeout(Duration::from_millis(500), feed.finished())
+                .await
+                .expect("收尾之后读者必须立刻返回");
+            let got = feed.outcome().expect("finished 之后 outcome 必为 Some");
+            assert_same_outcome(&got, &expected);
+        }
+    }
+
+    /// `FeedOutcome` 没有 `PartialEq`（生产侧只对它做 match），用例里逐变体比。
+    fn assert_same_outcome(got: &FeedOutcome, expected: &FeedOutcome) {
+        match (got, expected) {
+            (FeedOutcome::Completed { text: got }, FeedOutcome::Completed { text: want }) => {
+                assert_eq!(got, want)
+            }
+            (FeedOutcome::Cancelled { cause: got }, FeedOutcome::Cancelled { cause: want }) => {
+                assert_eq!(got, want, "取消成因必须原样带到读者")
+            }
+            (FeedOutcome::Failed { reason: got }, FeedOutcome::Failed { reason: want }) => {
+                assert_eq!(got, want, "失败原因必须原样带到读者")
+            }
+            _ => panic!("终态变体不一致: got={got:?} expected={expected:?}"),
+        }
+    }
+
+    /// 终态结果缺失时 `finish()` 自己补一条：缺了它，`finished` 之后就只剩
+    /// 「`None` 是什么意思」这个说不清的状态。
+    ///
+    /// 变异方法：去掉兜底分支 → `outcome()` 恒为 `None`。
+    #[test]
+    fn finish_fills_a_missing_outcome() {
+        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+        feed.finish();
+
+        let Some(FeedOutcome::Failed {
+            reason: TurnFailureReason::Other(reason),
+        }) = feed.outcome()
+        else {
+            panic!("缺失的终态必须补成类型化的失败原因");
+        };
+        assert_eq!(reason, LOOPER_CLOSED_WITHOUT_OUTCOME);
+    }
+
+    /// `finish()` 重复调用整体 no-op：终态帧只发一条，先记下的结果不被覆盖。
+    ///
+    /// 变异方法：去掉开头的 `finished` 判定 → 帧流里多一条 `done`（客户端会当成
+    /// 第二轮结束）。
+    #[tokio::test]
+    async fn finish_is_idempotent_and_keeps_the_first_outcome() {
+        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+        let frames = feed.start();
+
+        feed.record_outcome(FeedOutcome::Cancelled {
+            cause: CancelCause::Cap,
+        });
+        feed.finish();
+        // 迟到的记录与重复的收尾都不得改写已收敛的终态。
+        feed.record_outcome(FeedOutcome::Cancelled {
+            cause: CancelCause::User,
+        });
+        feed.finish();
+
+        let events = collect(frames).await;
+        let names: Vec<&str> = events.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(names, vec!["turn_snapshot", "done"], "终态帧只发一条");
+        let got = feed.outcome().expect("finished 之后 outcome 必为 Some");
+        assert_same_outcome(
+            &got,
+            &FeedOutcome::Cancelled {
+                cause: CancelCause::Cap,
+            },
+        );
+    }
+
+    /// 先等、后置位也要醒，且醒来那一刻 `outcome()` 已经有值 —— 这是「等终态」这条
+    /// 路径唯一要保证的事。
+    ///
+    /// 变异方法：`finish()` 里漏掉 `send_replace(true)` → 读者永远醒不来；把置位挪到
+    /// 填 `outcome` 之前 → 醒来读到的仍是 `None`。
+    #[tokio::test]
+    async fn a_reader_waiting_before_the_turn_settles_is_woken_with_the_outcome() {
+        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+        let waiter = {
+            let feed = Arc::clone(&feed);
+            tokio::spawn(async move {
+                feed.finished().await;
+                feed.outcome()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "还没收尾，读者必须还等在那里");
+
+        feed.record_outcome(FeedOutcome::Completed {
+            text: "答".to_string(),
+        });
+        feed.finish();
+
+        let outcome = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("收尾必须唤醒先来的读者")
+            .expect("读者任务不得 panic");
+        let Some(got) = outcome else {
+            panic!("finished() 返回之后 outcome() 必为 Some");
+        };
+        assert_same_outcome(
+            &got,
+            &FeedOutcome::Completed {
+                text: "答".to_string(),
+            },
+        );
+    }
+
+    /// 发布 `done` 帧不等于终态收敛：run 自己发完 `done` 之后还要落库与改写成因，
+    /// 读者必须等收尾守卫 —— 否则读到的是一个还没落库的「完成」。
+    ///
+    /// 变异方法：让 `apply(Done)` 直接置位 `finished` → 第二个超时断言变红。
+    #[tokio::test]
+    async fn a_published_done_does_not_settle_the_reader() {
+        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+        feed.publish(done());
+        assert!(feed.attach().is_none(), "终态帧之后不再接受订阅");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), feed.finished())
+                .await
+                .is_err(),
+            "run 自己发的那条 done 不是终态收敛"
+        );
+
+        feed.finish();
+        tokio::time::timeout(Duration::from_millis(500), feed.finished())
+            .await
+            .expect("收尾守卫置位后读者必须返回");
+        assert_eq!(feed.snapshot().seq, 1, "已发过 done 就不再补一条");
     }
 
     /// 取消的可见性由快照承载，不额外占一帧：`turn_snapshot` 是订阅首帧专用载荷，

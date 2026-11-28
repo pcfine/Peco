@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use model_provider::{Content, Usage, text_of_blocks};
-use peco_core::agent::{AgentLooper, LooperEvent, LooperState, ResponseOrigin};
+use peco_core::agent::{
+    AgentLooper, LooperEvent, LooperState, ResponseOrigin, TurnFailureReason, TurnOutcome,
+};
+use peco_core::machine::{MAX_ARTIFACTS_PER_TASK, TaskSink, artifact_from_decl};
 use peco_core::session::Session;
 use peco_core::session::SessionPersister;
 use peco_core::tools::KnowledgeAccess;
@@ -40,7 +43,7 @@ use crate::space::SpaceEnv;
 use crate::space::registry::SpaceRegistry;
 
 use super::active::{ChatActiveRuns, ChatControl, RunRegistration};
-use super::feed::{LiveFrames, TurnFeed};
+use super::feed::{Audience, CancelCause, FeedOutcome, LiveFrames, TurnFeed};
 use super::interrupt::relabel_last_interrupted_turn;
 use super::sse::{
     ChatSseEvent, SubAgentInfo, UsageData, extract_sub_agent_result, map_looper_event,
@@ -53,6 +56,8 @@ pub(crate) enum RunSink {
     Live(Arc<TurnFeed>),
     /// 唤醒轮：没有前端在看，事件只需进 feed（快照与终态判定照旧工作）。
     Headless(Arc<TurnFeed>),
+    /// 派发进会话的一轮：同样没人守着连接，但有客户端能暂停。
+    Dispatch(Arc<TurnFeed>),
 }
 
 impl RunSink {
@@ -63,13 +68,17 @@ impl RunSink {
 
     fn feed(&self) -> &Arc<TurnFeed> {
         match self {
-            Self::Live(feed) | Self::Headless(feed) => feed,
+            Self::Live(feed) | Self::Headless(feed) | Self::Dispatch(feed) => feed,
         }
     }
 
-    /// 只决定唤醒侧副作用（唤醒信号、首轮标题），不决定运行生命周期。
-    fn is_headless(&self) -> bool {
-        matches!(self, Self::Headless(_))
+    /// 这一轮的受众。出口形态与受众一一对应，转换只在这一个点发生。
+    fn audience(&self) -> RunAudience {
+        match self {
+            Self::Live(_) => RunAudience::Live,
+            Self::Headless(_) => RunAudience::Headless,
+            Self::Dispatch(_) => RunAudience::Dispatch,
+        }
     }
 }
 
@@ -141,7 +150,55 @@ impl Default for RunLimits {
 
 /// 上限中止写进历史的中断成因。与停机那条同理：core 的取消路径只会写「用户取消」，
 /// 而这一轮不是用户停的。
-const CAP_CANCEL_REASON: &str = "wake turn run limit";
+///
+/// 按受众分开：唤醒轮与派发进会话的轮是两件事，历史里要能分得开。
+const WAKE_CAP_CANCEL_REASON: &str = "wake turn run limit";
+/// 派发进会话的那一轮。
+const DISPATCH_CAP_CANCEL_REASON: &str = "dispatch turn run limit";
+
+/// 时长的人读形态：整小时说小时，其余说分钟。
+///
+/// 上限默认是 90 分钟 + 30 分钟宽限，用户读到的是「2 小时」；注入毫秒级上限的
+/// 只有用例，那里说「分钟」不会误导任何人。
+fn duration_text(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{} 小时", secs / 3600)
+    } else {
+        format!("{} 分钟", secs.div_ceil(60))
+    }
+}
+
+/// 上限到点的帧文案：说清是哪一种轮、上限多长。
+///
+/// 上限是注入值（用例注入毫秒级的一组），写死「2 小时」在那些场景里与事实相反；
+/// 两种受众的轮上限也不是同一件事。
+fn cap_exceeded_message(audience: RunAudience, limits: RunLimits) -> String {
+    let cap = limits.headless_run.saturating_add(limits.headless_grace);
+    let subject = match audience {
+        RunAudience::Headless => "唤醒轮",
+        RunAudience::Dispatch => "派发轮",
+        // 上限不作用于用户手打的一轮（见 [`RunAudience::cap_applies`]），这句取不到；
+        // 给一个不指向任何具体受众的说法，免得为一条不可达分支造出第三种轮。
+        RunAudience::Live => "本轮",
+    };
+    format!("{subject}超过 {}上限，服务端已中止", duration_text(cap))
+}
+
+/// 打断这一轮：先解释原因，再把成因落进 feed。
+///
+/// 两件事必须同时发生：取消之后 looper 若迟迟不收敛，事件循环会在收尾预算到点时
+/// 直接 `break`，此后不会再有终态事件 —— 缺这一条成因，「上限到点」与「停机」
+/// 都会被记成执行体异常。
+fn interrupt(sink: &RunSink, message: String, cause: CancelCause) {
+    sink.feed().mark_cancelling();
+    sink.send(ChatSseEvent::Error {
+        message,
+        cancelled: true,
+        conversation_id: sink.feed().conversation_id(),
+    });
+    sink.feed().record_outcome(FeedOutcome::Cancelled { cause });
+}
 
 /// 上限的到点时刻：`max(起点 + 运行上限 + 宽限, 最近一次注意力 + 宽限)`。
 ///
@@ -159,11 +216,6 @@ fn headless_deadline(
     }
 }
 
-/// 轮级上限只认 spawn 时定死的受众，不读订阅者数。
-fn cap_applies(audience: &RunAudience) -> bool {
-    matches!(audience, RunAudience::Headless)
-}
-
 /// 停机取消之后等 looper 收尾的上限（冻结 + 落盘）。
 ///
 /// 工具卡住时这一轮永远走不到 Idle：宁可少落一条快照，也不能让进程等在这里
@@ -175,14 +227,64 @@ pub(crate) const SHUTDOWN_SETTLE: Duration = Duration::from_secs(4);
 // 用户 Resume 或 Cancel。这是要的语义：暂停若会自己到点取消，用户回来时看到的
 // 就是一句悄悄消失的对话。条目何时释放，完全由用户决定。
 
-/// 这一轮有没有 HTTP 订阅者。
+/// 这一轮的受众：决定唤醒侧副作用、首轮标题、暂停语义与轮级上限。
 ///
-/// 决定两件事，且都在 spawn 时定死：唤醒侧的副作用（要发 `wake_turn_done`、不改
-/// 会话标题），以及这一轮有没有轮级上限（只有唤醒轮有）。收尾本身仍只由 looper
-/// 事件流、用户 cancel 与停机决定 —— 后续订阅者的来去不改变这里任何一项。
+/// 五件事各有取值，而不是一个「有没有订阅者」的布尔量：派发进会话的一轮要给唤醒
+/// 信号、要有轮级上限，同时必须接受 pause / resume —— 单一判据在这里必然自相
+/// 矛盾。收尾本身仍只由 looper 事件流、用户 cancel 与停机决定 —— 后续订阅者的
+/// 来去不改变这里任何一项。
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum RunAudience {
+    /// 用户手打的一轮，有客户端在看。
     Live,
+    /// 唤醒轮：没有客户端，也没人能救。
     Headless,
+    /// 派发进来的会话轮：同样没人守着连接，但有客户端能暂停。
+    Dispatch,
+}
+
+impl RunAudience {
+    /// 轮级上限：没有人能救的轮需要一个绝对上限。派发来的轮同样算 —— 派发方等不
+    /// 到一个不会现身的用户来停它。
+    fn cap_applies(self) -> bool {
+        matches!(self, Self::Headless | Self::Dispatch)
+    }
+
+    /// 唤醒侧副作用：没有连接在等帧流，不广播前端就永远不刷新。
+    fn wants_wake_signal(self) -> bool {
+        matches!(self, Self::Headless | Self::Dispatch)
+    }
+
+    /// 唤醒轮没有人能发 Resume：真去 pause 会把 looper 与守卫一起钉在暂停态，
+    /// 该会话的唤醒队列从此永久让路。
+    fn ignores_pause(self) -> bool {
+        matches!(self, Self::Headless)
+    }
+
+    /// 首轮标题取用户的第一条消息，只有用户手打的轮有这句话：派发轮的第一条消息
+    /// 是任务提示词，改成标题只会在列表里留一条没人认得的记录。
+    fn auto_title(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// 上限到点写进历史与帧文案的成因。`Live` 轮没有上限（见 [`Self::cap_applies`]），
+    /// 取不到它；给最小同形值而不是 panic，是因为这句只作措辞。
+    fn cap_cancel_reason(self) -> &'static str {
+        match self {
+            Self::Headless => WAKE_CAP_CANCEL_REASON,
+            Self::Dispatch => DISPATCH_CAP_CANCEL_REASON,
+            Self::Live => WAKE_CAP_CANCEL_REASON,
+        }
+    }
+
+    /// wire 快照里的受众。与 [`Audience`] 是两套枚举，转换只在这一个点显式发生。
+    fn feed_audience(self) -> Audience {
+        match self {
+            Self::Live => Audience::Live,
+            Self::Headless => Audience::Headless,
+            Self::Dispatch => Audience::Dispatch,
+        }
+    }
 }
 
 /// 一次运行所需的外部依赖。
@@ -200,6 +302,10 @@ pub(crate) struct RunDeps<'a> {
     /// 轮级上限：三个起轮入口传的是同一份值（HTTP 取 `AppState` 的那一份，投递端
     /// 与调度器在装配时各拿一份拷贝）。
     pub limits: RunLimits,
+    /// 这一轮所属任务的写入口。`Some` 只出现在「任务变会话轮」的执行体里：工具
+    /// 声明的产物要同时进任务快照，否则台账/inspect 侧看不见它们。三个起轮入口
+    /// （HTTP / 唤醒投递 / 定时任务）传 `None` —— 那些轮没有任务可写。
+    pub artifacts: Option<TaskSink>,
 }
 
 /// 装配失败面：只覆盖 spawn 之前的一段，跑起来之后的错误走日志与落库。
@@ -231,6 +337,40 @@ fn backfill_assistant_text(
         return;
     }
     assistant_text.push_str(text);
+}
+
+/// 本轮终态落进 feed 的那一份。
+///
+/// 取消的成因只能在这里分辨：core 的取消路径对用户停、上限到点、停机一视同仁，
+/// 三者的任务终态却不同（`Canceled` / `TimedOut` / `Canceled`）。两个旗标按「上限
+/// 优先」判：上限已经先到点，之后到来的停机不再改写这一轮的性质。
+fn feed_outcome(outcome: &TurnOutcome, capping: bool, shutting_down: bool) -> FeedOutcome {
+    match outcome {
+        TurnOutcome::Success { text } => FeedOutcome::Completed { text: text.clone() },
+        TurnOutcome::Failed {
+            reason: TurnFailureReason::Cancelled,
+            ..
+        } if capping => FeedOutcome::Cancelled {
+            cause: CancelCause::Cap,
+        },
+        TurnOutcome::Failed {
+            reason: TurnFailureReason::Cancelled,
+            ..
+        } if shutting_down => FeedOutcome::Cancelled {
+            cause: CancelCause::Shutdown,
+        },
+        TurnOutcome::Failed {
+            reason: TurnFailureReason::Cancelled,
+            ..
+        } => FeedOutcome::Cancelled {
+            cause: CancelCause::User,
+        },
+        // 其余失败原因原样带类型过去：下游按 `TurnFailureReason` 分类，从英文文案
+        // 反解等于把会演进的措辞当成契约。
+        TurnOutcome::Failed { reason, .. } => FeedOutcome::Failed {
+            reason: reason.clone(),
+        },
+    }
 }
 
 /// 记下本轮的 token 用量 —— `TurnComplete` 是它唯一出现的载荷。
@@ -393,14 +533,13 @@ pub(crate) async fn spawn_run(
         .ok_or(RunError::Busy)?;
 
     // 受众在首帧快照里下发，晚于 `feed.start()` 就赶不上了。
-    if matches!(audience, RunAudience::Headless) {
-        feed.mark_headless();
-    }
+    feed.mark_audience(audience.feed_audience());
     // 上限的有无也由受众定死，且必须在这里取：`audience` 随后被 move 进 sink。
-    let capped = cap_applies(&audience);
+    let capped = audience.cap_applies();
     let sink = match audience {
         RunAudience::Live => RunSink::Live(Arc::clone(&feed)),
         RunAudience::Headless => RunSink::Headless(Arc::clone(&feed)),
+        RunAudience::Dispatch => RunSink::Dispatch(Arc::clone(&feed)),
     };
     // 订阅端在 spawn 之前取：此刻 feed 还没有任何帧、也必然未进入终态。放到
     // spawn 之后取，一轮极快的对话可能已经发完 `done`，这一轮的首帧就没了。
@@ -426,6 +565,8 @@ pub(crate) async fn spawn_run(
     // 上限当场取值：`deps` 借自调用方，进不了 spawn 出的任务。
     let limits = deps.limits;
     let db_for_bg = deps.pool.clone();
+    // sink 随任务进后台是安全的：它持的是 Hub 的弱引用，不延长任何寿命。
+    let artifacts_for_bg = deps.artifacts;
     // 唤醒轮没有客户端，只能靠广播告诉前端「这个会话里多了一条消息」。
     let tasks_for_bg = Arc::clone(&deps.env.tasks);
     let ws_id_for_bg = ws_id.to_string();
@@ -446,7 +587,7 @@ pub(crate) async fn spawn_run(
         };
 
         // 只有无客户端的一轮需要这条信号：HTTP 入口的前端已经在看帧流。
-        let _wake_turn_signal = sink.is_headless().then(|| WakeTurnSignal {
+        let _wake_turn_signal = sink.audience().wants_wake_signal().then(|| WakeTurnSignal {
             tasks: tasks_for_bg,
             ws_id: ws_id_for_bg,
             conversation_id: conv_id_for_bg.clone(),
@@ -504,6 +645,8 @@ pub(crate) async fn spawn_run(
         let mut persisted_this_turn = false;
         // 终态帧（`done`）是否已经发出。没有就在收尾时补一条。
         let mut terminal_published = false;
+        // 已经上浮进任务快照的声明条数：上限按任务累计，不是按事件。
+        let mut declared_artifacts = 0usize;
         // 非正常退出的解释帧：不补的话订阅者只能把「没有 done 的断流」当成网络故障。
         let mut abnormal_exit: Option<ChatSseEvent> = None;
 
@@ -665,6 +808,10 @@ pub(crate) async fn spawn_run(
                                 saw_text_delta,
                                 outcome.text(),
                             );
+                            // 终态趁类型化原因还在手上落进 feed：这条事件一旦被压成
+                            // 英文文案的 `Error` 帧，成因就再也取不回来了。
+                            sink.feed()
+                                .record_outcome(feed_outcome(outcome, capping, shutting_down));
                         }
                         if !assistant_text.is_empty() {
                             // 与 user 行同理：落库失败只留痕，不影响这一轮。
@@ -687,10 +834,10 @@ pub(crate) async fn spawn_run(
                                 ),
                             }
 
-                            // 仅首轮对话时根据用户第一条消息自动生成标题；唤醒轮没有
-                            // 用户，把标题改成 `[peco-wake] …` 只会在列表里留一条没人
-                            // 认得的记录。
-                            if is_first_turn && !sink.is_headless() {
+                            // 仅首轮对话时根据用户第一条消息自动生成标题；没有用户的
+                            // 轮（唤醒 / 派发）改了标题只会在列表里留一条没人认得的
+                            // 记录。
+                            if is_first_turn && sink.audience().auto_title() {
                                 let short: String = message_for_bg.chars().take(50).collect();
                                 let new_title = if short.len() >= message_for_bg.len() {
                                     short
@@ -735,6 +882,11 @@ pub(crate) async fn spawn_run(
                     }
 
                     Some(LooperEvent::Shutdown { total_usage, .. }) => {
+                        // looper 自己收摊，而这一轮没有走到终态事件：按「被停机打断」记。
+                        // 已有终态（`TurnComplete` 先到）时先到者胜，这一条不生效。
+                        sink.feed().record_outcome(FeedOutcome::Cancelled {
+                            cause: CancelCause::Shutdown,
+                        });
                         sink.send(ChatSseEvent::Done {
                             usage: UsageData::from(total_usage),
                             conversation_id: conv_id_for_bg.clone(),
@@ -767,6 +919,33 @@ pub(crate) async fn spawn_run(
                         )
                         .await;
                         sink.send(sse_ev);
+
+                        // 声明还有第二个出口：派发轮有任务，台账与 inspect 读的是任务
+                        // 快照而不是 `artifacts` 表。上限与写失败口径与 core 的
+                        // `AgentMachine` 一致 —— 上限按任务累计，丢一条不改变本轮收敛。
+                        if let Some(task_sink) = &artifacts_for_bg {
+                            for decl in artifacts {
+                                if declared_artifacts >= MAX_ARTIFACTS_PER_TASK {
+                                    tracing::warn!(
+                                        conversation_id = %conv_id_for_bg,
+                                        "artifact declarations beyond the per-task cap are dropped"
+                                    );
+                                    break;
+                                }
+                                let Some(artifact) = artifact_from_decl(decl) else {
+                                    continue;
+                                };
+                                if let Err(err) = task_sink.artifact(artifact).await {
+                                    tracing::warn!(
+                                        conversation_id = %conv_id_for_bg,
+                                        path = %decl.path,
+                                        error = %err,
+                                        "artifact declaration dropped; the hub refused it"
+                                    );
+                                }
+                                declared_artifacts += 1;
+                            }
+                        }
                     }
 
                     // 一轮结束在 Idle：一轮一条流，注册条目随任务 drop，于是「忙」
@@ -853,14 +1032,13 @@ pub(crate) async fn spawn_run(
                             .deadline()
                             .saturating_duration_since(pulse.started())
                             .as_secs(),
-                        "headless run reached the run limit; cancelling the turn"
+                        "the run reached its run limit; cancelling the turn"
                     );
-                    sink.feed().mark_cancelling();
-                    sink.send(ChatSseEvent::Error {
-                        message: "唤醒轮超过 2 小时上限，服务端已中止".to_string(),
-                        cancelled: true,
-                        conversation_id: conv_id_for_bg.clone(),
-                    });
+                    interrupt(
+                        &sink,
+                        cap_exceeded_message(sink.audience(), limits),
+                        CancelCause::Cap,
+                    );
                     if let Err(e) = handle.cancel().await {
                         tracing::warn!(
                             conversation_id = %conv_id_for_bg,
@@ -896,8 +1074,9 @@ pub(crate) async fn spawn_run(
                 cmd = control_rx.recv() => {
                     match cmd {
                         // 无客户端的运行没有人能发 Resume：真去 pause 会把 looper 与守卫
-                        // 一起钉在暂停态，该会话的唤醒队列从此永久让路。
-                        Some(ChatControl::Pause) if sink.is_headless() => {
+                        // 一起钉在暂停态，该会话的唤醒队列从此永久让路。派发来的轮不属于
+                        // 这一类 —— 有客户端能 Resume。
+                        Some(ChatControl::Pause) if sink.audience().ignores_pause() => {
                             tracing::warn!(
                                 conversation_id = %conv_id_for_bg,
                                 "headless run ignores pause; no client can resume it"
@@ -912,7 +1091,7 @@ pub(crate) async fn spawn_run(
                                 );
                             }
                         }
-                        Some(ChatControl::Resume) if sink.is_headless() => {
+                        Some(ChatControl::Resume) if sink.audience().ignores_pause() => {
                             tracing::warn!(
                                 conversation_id = %conv_id_for_bg,
                                 "headless run has nothing to resume"
@@ -979,12 +1158,11 @@ pub(crate) async fn spawn_run(
                         Some(ChatControl::Shutdown) => {
                             // 先告知断开的原因，再走 core 的取消收尾：冻结与落盘都在
                             // looper 侧，本任务消费事件到 Idle，落盘因此早于进程退出。
-                            sink.feed().mark_cancelling();
-                            sink.send(ChatSseEvent::Error {
-                                message: "服务重启，本轮已中止".to_string(),
-                                cancelled: true,
-                                conversation_id: conv_id_for_bg.clone(),
-                            });
+                            interrupt(
+                                &sink,
+                                "服务重启，本轮已中止".to_string(),
+                                CancelCause::Shutdown,
+                            );
                             if let Err(e) = handle.cancel().await {
                                 tracing::warn!(
                                     conversation_id = %conv_id_for_bg,
@@ -1056,8 +1234,12 @@ pub(crate) async fn spawn_run(
         // 读到的还是没有中断标记的旧快照。改写失败只留痕 —— 历史里那句
         // `cancelled by user` 会让用户以为是自己停的，但这一轮该落的正文已经在库里。
         if capping
-            && let Err(e) =
-                relabel_last_interrupted_turn(&db_for_bg, &conv_id_for_bg, CAP_CANCEL_REASON).await
+            && let Err(e) = relabel_last_interrupted_turn(
+                &db_for_bg,
+                &conv_id_for_bg,
+                sink.audience().cap_cancel_reason(),
+            )
+            .await
         {
             tracing::warn!(
                 conversation_id = %conv_id_for_bg,
@@ -1074,9 +1256,10 @@ pub(crate) async fn spawn_run(
 mod tests {
     use std::time::Duration;
 
-    use peco_core::agent::TurnOutcome;
-
     use super::*;
+
+    /// 唤醒轮上限写进历史的那一句（与端到端用例断言的值同字面量）。
+    const CAP_REASON: &str = "wake turn run limit";
 
     #[test]
     fn backfills_when_no_delta_was_seen() {
@@ -1255,14 +1438,305 @@ mod tests {
 
     /// `Live` 轮没有轮级上限：它只由用户 cancel 与停机收。
     ///
-    /// 变异方法：`cap_applies` 改成恒 `true` → 用户手打的一轮也会在 2 小时后被掐断，
+    /// 变异方法：`cap_applies` 改成恒 `true` → 用户手打的一轮也会在上限到点时被掐断，
     /// 第一条断言变红。
     #[test]
-    fn the_cap_only_applies_to_headless_runs() {
-        assert!(!cap_applies(&RunAudience::Live), "用户在看的一轮不设上限");
+    fn the_cap_applies_to_unwatched_audiences() {
+        assert!(!RunAudience::Live.cap_applies(), "用户在看的一轮不设上限");
         assert!(
-            cap_applies(&RunAudience::Headless),
+            RunAudience::Headless.cap_applies(),
             "无人可救的唤醒轮必须有上限"
+        );
+        assert!(
+            RunAudience::Dispatch.cap_applies(),
+            "派发方等不到一个不会现身的用户来停它，同样要有上限"
+        );
+    }
+
+    /// 受众五谓词的取值表。
+    ///
+    /// 前两行是既有两个受众的逐条回归：Live 无上限、无唤醒信号、接受暂停、要标题；
+    /// Headless 有上限、要唤醒信号、忽略暂停、不改标题。第三行是新受众 —— 它必须与
+    /// 前两者都不同，否则「派发进会话」只是换个名字。
+    ///
+    /// 变异方法：`ignores_pause` 写成 `Headless | Dispatch` → Dispatch 那行的暂停断言
+    /// 变红（派发来的轮会被钉死在暂停态）；`auto_title` 写成恒 `true` → 后两行的标题
+    /// 断言变红；`wants_wake_signal` 漏掉 Dispatch → 第三行的唤醒断言变红。
+    #[test]
+    fn the_audience_table_pins_both_existing_audiences_and_the_new_one() {
+        // (受众, 有轮级上限, 要唤醒信号, 忽略 pause/resume, 自动标题)
+        let table = [
+            (RunAudience::Live, false, false, false, true),
+            (RunAudience::Headless, true, true, true, false),
+            (RunAudience::Dispatch, true, true, false, false),
+        ];
+
+        for (audience, capped, wakes, ignores_pause, titles) in table {
+            assert_eq!(audience.cap_applies(), capped, "{audience:?}: 轮级上限");
+            assert_eq!(
+                audience.wants_wake_signal(),
+                wakes,
+                "{audience:?}: 唤醒信号"
+            );
+            assert_eq!(
+                audience.ignores_pause(),
+                ignores_pause,
+                "{audience:?}: pause / resume 是否被忽略"
+            );
+            assert_eq!(audience.auto_title(), titles, "{audience:?}: 首轮标题");
+        }
+    }
+
+    /// 上限成因文案按受众取：Headless 保持历史里的那一句逐字节不变，Dispatch 另起
+    /// 一句 —— 两者在历史里必须分得开。
+    ///
+    /// 变异方法：让 `cap_cancel_reason` 恒返回唤醒那句 → Dispatch 断言变红。
+    #[test]
+    fn the_cap_cause_is_written_per_audience() {
+        assert_eq!(RunAudience::Headless.cap_cancel_reason(), CAP_REASON);
+        assert_eq!(
+            RunAudience::Dispatch.cap_cancel_reason(),
+            "dispatch turn run limit"
+        );
+    }
+
+    /// 上限到点的帧文案：按受众取主语，按上限报时长。
+    ///
+    /// 第一条是逐字节回归：用户在历史里读到的那句不能因为内部换了成因标识而改写。
+    ///
+    /// 变异方法：时长只输出分钟 → 第一条变红（会变成「120 分钟」）；主语写成固定
+    /// 「唤醒轮」→ 派发轮那条变红。
+    #[test]
+    fn the_cap_frame_reports_the_audience_and_the_actual_cap() {
+        let limits = RunLimits::default();
+        assert_eq!(
+            cap_exceeded_message(RunAudience::Headless, limits),
+            "唤醒轮超过 2 小时上限，服务端已中止",
+            "默认上限下的唤醒轮文案必须与用户读到的那句逐字节一致"
+        );
+        assert_eq!(
+            cap_exceeded_message(RunAudience::Dispatch, limits),
+            "派发轮超过 2 小时上限，服务端已中止",
+            "派发进会话的一轮不是唤醒轮"
+        );
+
+        // 非整小时的上限说分钟：注入毫秒级/分钟级上限的只有用例与运维改动。
+        let injected = RunLimits {
+            headless_run: Duration::from_secs(90 * 60),
+            headless_grace: Duration::ZERO,
+            cap_settle: Duration::from_secs(2),
+        };
+        assert_eq!(
+            cap_exceeded_message(RunAudience::Headless, injected),
+            "唤醒轮超过 90 分钟上限，服务端已中止"
+        );
+    }
+
+    /// 时长的人读形态：整小时说小时，其余说分钟。
+    ///
+    /// 变异方法：只输出分钟 → 前两条变红；只输出小时（截断）→ 后两条变红。
+    #[test]
+    fn durations_read_as_hours_only_when_they_are_whole_hours() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        assert_eq!(duration_text(minutes(120)), "2 小时");
+        assert_eq!(duration_text(minutes(60)), "1 小时");
+        assert_eq!(duration_text(minutes(90)), "90 分钟");
+        assert_eq!(duration_text(minutes(59)), "59 分钟");
+    }
+
+    /// 打断这一轮时成因必须与说明帧一起落地。
+    ///
+    /// 取消之后 looper 若一直不收敛，事件循环会在收尾预算到点时直接 `break`，
+    /// 此后不会再有终态事件 —— 只有收尾守卫补的 `done`。成因靠在投取消的同一处
+    /// 记下，否则「上限到点」与「停机」都会退化成执行体异常。
+    ///
+    /// 变异方法：去掉 `interrupt` 里的 `record_outcome` → 两条断言都变成
+    /// `Failed{Other("looper closed without terminal event")}`。
+    #[tokio::test]
+    async fn an_interruption_keeps_its_cause_when_the_looper_never_settles() {
+        let caps = Arc::new(TurnFeed::new("conv-cap".to_string()));
+        let sink = RunSink::Headless(Arc::clone(&caps));
+        interrupt(
+            &sink,
+            cap_exceeded_message(RunAudience::Headless, RunLimits::default()),
+            CancelCause::Cap,
+        );
+        // 收尾预算到点：循环 break，只剩收尾守卫跑过 `finish()`。
+        drop(TurnEndGuard {
+            feed: Arc::clone(&caps),
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), caps.finished())
+            .await
+            .expect("收尾守卫必须置位终态");
+        assert!(
+            matches!(
+                caps.outcome(),
+                Some(FeedOutcome::Cancelled {
+                    cause: CancelCause::Cap
+                })
+            ),
+            "上限到点不得退化成执行体异常，实际 {:?}",
+            caps.outcome()
+        );
+
+        let shutdown = Arc::new(TurnFeed::new("conv-shutdown".to_string()));
+        let sink = RunSink::Live(Arc::clone(&shutdown));
+        interrupt(
+            &sink,
+            "服务重启，本轮已中止".to_string(),
+            CancelCause::Shutdown,
+        );
+        drop(TurnEndGuard {
+            feed: Arc::clone(&shutdown),
+        });
+        assert!(
+            matches!(
+                shutdown.outcome(),
+                Some(FeedOutcome::Cancelled {
+                    cause: CancelCause::Shutdown
+                })
+            ),
+            "停机中断同样不得退化成执行体异常，实际 {:?}",
+            shutdown.outcome()
+        );
+    }
+
+    /// 终态映射（取消的成因只能在这一侧分开）：四种终态各一条，失败原因原样带类型。
+    ///
+    /// 变异方法：把 `Failed{reason}` 改成从文案反解 → `RateLimited` 那条变红；
+    /// 让 `capping` 不再优先 → Cap 那条落成 `Canceled` 而不是超时。
+    #[test]
+    fn every_terminal_state_lands_in_the_feed_as_a_typed_outcome() {
+        assert_same_outcome(
+            &feed_outcome(
+                &TurnOutcome::Success {
+                    text: "答".to_string(),
+                },
+                false,
+                false,
+            ),
+            &FeedOutcome::Completed {
+                text: "答".to_string(),
+            },
+        );
+
+        let cancelled = TurnOutcome::Failed {
+            reason: TurnFailureReason::Cancelled,
+            partial_text: String::new(),
+        };
+        assert_same_outcome(
+            &feed_outcome(&cancelled, false, false),
+            &FeedOutcome::Cancelled {
+                cause: CancelCause::User,
+            },
+        );
+        assert_same_outcome(
+            &feed_outcome(&cancelled, true, false),
+            &FeedOutcome::Cancelled {
+                cause: CancelCause::Cap,
+            },
+        );
+        assert_same_outcome(
+            &feed_outcome(&cancelled, false, true),
+            &FeedOutcome::Cancelled {
+                cause: CancelCause::Shutdown,
+            },
+        );
+        // 上限先到点、随后又赶上停机：这一轮的性质是「超时」，不再改写。
+        assert_same_outcome(
+            &feed_outcome(&cancelled, true, true),
+            &FeedOutcome::Cancelled {
+                cause: CancelCause::Cap,
+            },
+        );
+
+        let rate_limited = TurnFailureReason::RateLimited {
+            attempts: 3,
+            message: "429 Too Many Requests".to_string(),
+        };
+        assert_same_outcome(
+            &feed_outcome(
+                &TurnOutcome::Failed {
+                    reason: rate_limited.clone(),
+                    partial_text: String::new(),
+                },
+                false,
+                false,
+            ),
+            &FeedOutcome::Failed {
+                reason: rate_limited,
+            },
+        );
+    }
+
+    /// `FeedOutcome` 没有 `PartialEq`（生产侧只对它做 match），用例里逐变体比。
+    fn assert_same_outcome(got: &FeedOutcome, expected: &FeedOutcome) {
+        match (got, expected) {
+            (FeedOutcome::Completed { text: got }, FeedOutcome::Completed { text: want }) => {
+                assert_eq!(got, want)
+            }
+            (FeedOutcome::Cancelled { cause: got }, FeedOutcome::Cancelled { cause: want }) => {
+                assert_eq!(got, want, "取消成因必须原样带到读者")
+            }
+            (FeedOutcome::Failed { reason: got }, FeedOutcome::Failed { reason: want }) => {
+                assert_eq!(got, want, "失败原因必须原样带到读者")
+            }
+            _ => panic!("终态变体不一致: got={got:?} expected={expected:?}"),
+        }
+    }
+
+    /// panic 展开也只能经收尾守卫收敛：`finish()` 是唯一置位点，读者与终态结果都在
+    /// 它之后才可见。
+    ///
+    /// 变异方法：把守卫从任务里挪走（或让 `finish()` 不补缺失的终态）→ 超时或
+    /// `outcome` 断言变红。
+    #[tokio::test]
+    async fn a_panicking_turn_still_settles_the_feed() {
+        let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let feed = Arc::clone(&feed);
+            move || {
+                let _end_guard = TurnEndGuard {
+                    feed: Arc::clone(&feed),
+                };
+                panic!("looper exploded");
+            }
+        }))
+        .is_err();
+        assert!(unwound, "用例得真的展开一次");
+
+        tokio::time::timeout(Duration::from_millis(500), feed.finished())
+            .await
+            .expect("展开路径也必须置位终态");
+        assert!(
+            matches!(
+                feed.outcome(),
+                Some(FeedOutcome::Failed {
+                    reason: TurnFailureReason::Other(_)
+                })
+            ),
+            "没有终态事件的一轮只能落成 looper_closed"
+        );
+    }
+
+    /// 受众与 wire 值一一对应：两套枚举各守一层，转换点写错就会让前端把派发轮当成
+    /// 用户轮（多一个按不动的暂停按钮）或当成唤醒轮。
+    ///
+    /// 变异方法：`feed_audience` 的 Dispatch 分支写错 → 断言变红。
+    #[test]
+    fn every_audience_maps_to_its_wire_value() {
+        assert_eq!(
+            serde_json::to_value(RunAudience::Live.feed_audience()).unwrap(),
+            "live"
+        );
+        assert_eq!(
+            serde_json::to_value(RunAudience::Headless.feed_audience()).unwrap(),
+            "headless"
+        );
+        assert_eq!(
+            serde_json::to_value(RunAudience::Dispatch.feed_audience()).unwrap(),
+            "dispatch"
         );
     }
 
@@ -1302,7 +1776,10 @@ mod tests {
     fn a_live_sink_keeps_publishing_without_subscribers() {
         let feed = Arc::new(TurnFeed::new("conv-1".to_string()));
         let sink = RunSink::Live(Arc::clone(&feed));
-        assert!(!sink.is_headless(), "HTTP 入口不是唤醒轮");
+        assert!(
+            !sink.audience().wants_wake_signal(),
+            "HTTP 入口的轮不用广播告诉前端"
+        );
 
         let seq = sink.send(ChatSseEvent::TextDelta {
             content: "半段".to_string(),
@@ -1312,18 +1789,47 @@ mod tests {
         assert_eq!(feed.snapshot().text, "半段", "快照是这一轮的唯一在途视图");
     }
 
-    /// 唤醒轮的出口也是 feed（只是没人订阅），且 `is_headless` 仍然只描述唤醒侧。
+    /// 唤醒轮的出口也是 feed（只是没人订阅），受众仍然是唤醒轮。
     #[test]
     fn a_headless_sink_publishes_into_its_feed() {
         let feed = Arc::new(TurnFeed::new("conv-2".to_string()));
         let sink = RunSink::Headless(Arc::clone(&feed));
-        assert!(sink.is_headless());
+        assert_eq!(
+            sink.audience().wants_wake_signal(),
+            RunAudience::Headless.wants_wake_signal(),
+            "出口形态与受众一一对应"
+        );
 
         sink.send(ChatSseEvent::ReasoningDelta {
             content: "想".to_string(),
             conversation_id: "conv-2".to_string(),
         });
         assert_eq!(feed.snapshot().reasoning, "想");
+    }
+
+    /// 派发进会话的轮同样是 feed 出口，且它既不忽略暂停、也不改标题 —— 这两条是它与
+    /// 唤醒轮的全部区别，写错任一处的代价都是「派发轮被钉死在暂停态」或「会话标题被
+    /// 任务提示词覆盖」。
+    ///
+    /// 变异方法：`RunSink::Dispatch` 的 `audience()` 返回 `Headless` → 两条断言变红。
+    #[test]
+    fn a_dispatch_sink_keeps_its_own_audience() {
+        let feed = Arc::new(TurnFeed::new("conv-3".to_string()));
+        let sink = RunSink::Dispatch(Arc::clone(&feed));
+        let audience = sink.audience();
+
+        assert!(!audience.ignores_pause(), "有客户端能 Resume，暂停必须生效");
+        assert!(
+            !audience.auto_title(),
+            "派发轮的首条消息是任务提示词，不是标题"
+        );
+        assert!(audience.wants_wake_signal(), "没人守着连接，照旧广播");
+
+        sink.send(ChatSseEvent::TextDelta {
+            content: "半段".to_string(),
+            conversation_id: "conv-3".to_string(),
+        });
+        assert_eq!(feed.snapshot().text, "半段");
     }
 
     /// 收尾守卫必须在任何退出路径上补出 `done` —— 订阅者靠它结束帧流，缺一次就是

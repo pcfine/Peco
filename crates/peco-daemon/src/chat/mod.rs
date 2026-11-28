@@ -7,6 +7,7 @@
 
 pub(crate) mod active;
 pub(crate) mod conversation;
+pub(crate) mod dispatch_machine;
 pub(crate) mod feed;
 pub(crate) mod handler;
 pub(crate) mod images;
@@ -15,6 +16,7 @@ pub(crate) mod run;
 pub(crate) mod sse;
 
 pub use active::ChatActiveRuns;
+pub use dispatch_machine::AdmissionTable;
 pub use run::RunLimits;
 
 use axum::Router;

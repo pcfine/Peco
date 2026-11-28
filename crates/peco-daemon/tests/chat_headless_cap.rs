@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 /// 没有动静即失败，而不是让用例挂住。
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 上限写进历史的中断成因（与 `chat::run` 的 `CAP_CANCEL_REASON` 同值）。
+/// 上限写进历史的中断成因（与 `chat::run` 的 `WAKE_CAP_CANCEL_REASON` 同值）。
 const CAP_REASON: &str = "wake turn run limit";
 
 // ============================================================================

@@ -17,11 +17,12 @@ use peco_core::agent::{Agent, AgentError};
 use peco_core::knowledge::KnowledgeManager;
 use peco_core::machine::MachineRuntime;
 use peco_core::tools::{
-    OpenRequest, WorkspaceHandle, WorkspaceHub, WorkspaceOpenError, WorkspaceOpener,
-    WorkspaceToolError,
+    ConversationDispatch, OpenRequest, WorkspaceHandle, WorkspaceHub, WorkspaceOpenError,
+    WorkspaceOpener, WorkspaceToolError,
 };
 use peco_core::workspace::{WorkDir, WorkSpace};
 
+use crate::chat::dispatch_machine::DaemonConversationDispatch;
 use crate::db::teams::{self, NewTeam};
 use crate::db::workspaces::{self, EXIT_POLICY_INHERIT, NewWorkspace, WorkspaceRow};
 use crate::error::DaemonError;
@@ -231,7 +232,9 @@ impl DaemonOpener {
             .unwrap_or_else(|| team.clone());
         Ok(Arc::new(DaemonHandle {
             ws,
+            ws_id: row.id.clone(),
             label,
+            env: Arc::clone(&self.env),
             _watcher: watcher,
         }))
     }
@@ -290,7 +293,13 @@ impl WorkspaceOpener for DaemonOpener {
 /// Hub 交出去的 daemon 句柄：底层 `WorkSpace` + 逻辑 label。
 pub struct DaemonHandle {
     ws: Arc<WorkSpace>,
+    /// 空间的 `ws_id`：会话模式的预检要按 ws 查会话与任务。构造点唯一
+    /// （`open_inner` 手里就有这一行）。
+    ws_id: String,
     label: String,
+    /// 装配宿主。句柄自己**不**缓存任何启动之后才存在的依赖：它会被 Hub 缓存
+    /// 复用、此后不再重建，放进这里的晚绑定槽对已经存在的句柄就没有 setter。
+    env: Arc<SpaceEnv>,
     /// 团队目录监听。只在这里被持有：实例被 Hub 摘表 ⇒ 句柄 drop ⇒ watcher 停，
     /// 「空间关闭」与「停止监听」因此是同一个动作，不需要额外的注册表。
     _watcher: Option<FileWatcher>,
@@ -315,6 +324,17 @@ impl WorkspaceHandle for DaemonHandle {
 
     fn machine_runtime(&self) -> Weak<MachineRuntime> {
         self.ws.machine_runtime()
+    }
+
+    fn conversation_dispatch(&self) -> Option<Arc<dyn ConversationDispatch>> {
+        // 依赖在调用时解析：升级失败 = 宿主尚未装配完。开机期间没有任何派发调用方
+        // （HTTP 未监听、泵与调度器未构造），这个 `None` 不会被观测到。
+        let registry = self.env.space_registry()?;
+        Some(Arc::new(DaemonConversationDispatch::new(
+            Arc::clone(&self.env),
+            registry,
+            self.ws_id.clone(),
+        )))
     }
 }
 

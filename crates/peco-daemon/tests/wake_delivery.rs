@@ -852,7 +852,8 @@ async fn start_stream_turn(
 /// 释放，于是「连接开过但这一轮已经结束」时唤醒不再被挡。
 ///
 /// 先前的单测直接调 `turn_end_events` / `remember_turn_usage`：事件循环退不退都
-/// 绿。变异方法：把 `chat/run.rs` 的 Idle 分支改回 `}) if sink.is_headless() => {`
+/// 绿。变异方法：给 `chat/run.rs` 的 Idle 分支加回
+/// `}) if sink.audience().wants_wake_signal() => {` 守卫
 /// ⇒ 本轮既不发 `done` 也不断流，第一条断言在 [`STREAM_DEADLINE`] 处超时变红，
 /// 后三条也一并失去前提。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

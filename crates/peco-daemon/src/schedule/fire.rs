@@ -148,6 +148,7 @@ pub(crate) async fn fire(
             spaces: deps.spaces,
             chat_runs: deps.chat_runs.as_ref(),
             limits: deps.limits,
+            artifacts: None,
         },
         &task.target_ws_id,
         &conv,

@@ -195,6 +195,7 @@ impl DeliverySink for WakeDelivery {
             spaces: &self.spaces,
             chat_runs: &self.chat_runs,
             limits: self.limits,
+            artifacts: None,
         };
         match spawn_run(
             deps,

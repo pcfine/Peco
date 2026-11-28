@@ -32,6 +32,9 @@ use peco_core::tools::WorkspaceHub;
 use sqlx::SqlitePool;
 
 use crate::LOCAL_USER_ID;
+use crate::chat::ChatActiveRuns;
+use crate::chat::dispatch_machine::AdmissionTable;
+use crate::chat::run::RunLimits;
 use crate::config::DaemonConfig;
 use crate::db::workspaces::{self, WorkspaceRow};
 use crate::dynamic::SpaceCatalogContext;
@@ -43,6 +46,7 @@ use crate::memory::hook::MemoryExtractionHook;
 use crate::memory::recall::MemoryRecallContext;
 use crate::space::compaction_hooks::{CompactionMetricsHook, ContextShadowHook};
 use crate::space::peco::PecoIdentity;
+use crate::space::registry::SpaceRegistry;
 use crate::space::tasks::TaskObserver;
 
 /// 打开/关闭一个空间所需的全部外部依赖。
@@ -67,10 +71,21 @@ pub struct SpaceEnv {
     /// 台账写入端：观察 hook 是它的生产者，打开空间的用例需要拿到同一份
     /// （另建一个 `TaskObserver` 会让广播事件落进没人订阅的第二个通道）。
     pub tasks: Arc<TaskObserver>,
+    /// chat 轮的活跃控制表。必须与 `SpaceEnv` 同寿命：空间的 `DaemonHandle` 会被
+    /// Hub 回收重建，注册表若挂在句柄上，重开一次空间就换了一份「谁在跑」。
+    pub chat_runs: Arc<ChatActiveRuns>,
+    /// 轮级上限的唯一来源：唤醒投递、调度器、会话派发取的都是这一份，否则
+    /// 「上限必须长于投递超时」之类的断言会各自成立而互相矛盾。
+    pub run_limits: RunLimits,
+    /// per-ws 准入锁表。锁必须跨句柄存续（句柄会被回收重建），故挂在宿主上。
+    pub admission: Arc<AdmissionTable>,
     /// 已打开实例表，晚绑定：Hub 需要 opener，opener 又需要 Hub 才能把文件
     /// 变更扇出到同团队的其它空间，两者只能有一方事后注入。持 `Weak` 是为了
     /// 不在 Hub 之外给它续命。
     hub: OnceLock<Weak<WorkspaceHub>>,
+    /// ws_id → 已打开实例表。同样晚绑定：它要 Hub 才能构造，而 Hub 之前打开的
+    /// 空间句柄此后不会再重建，句柄里放槽就没有 setter 通路。持 `Weak` 同理。
+    space_registry: OnceLock<Weak<SpaceRegistry>>,
 }
 
 impl SpaceEnv {
@@ -80,6 +95,7 @@ impl SpaceEnv {
         system_config: SystemConfig,
         peco: Arc<PecoIdentity>,
         tasks: Arc<TaskObserver>,
+        chat_runs: Arc<ChatActiveRuns>,
     ) -> Self {
         Self {
             home: config.peco_home.clone(),
@@ -88,7 +104,11 @@ impl SpaceEnv {
             system_config,
             peco,
             tasks,
+            chat_runs,
+            run_limits: RunLimits::default(),
+            admission: Arc::new(AdmissionTable::new()),
             hub: OnceLock::new(),
+            space_registry: OnceLock::new(),
         }
     }
 
@@ -299,6 +319,22 @@ impl SpaceEnv {
     /// 已打开实例表；未注入时为 `None`。
     pub fn hub(&self) -> Option<Arc<WorkspaceHub>> {
         self.hub.get().and_then(Weak::upgrade)
+    }
+
+    /// 注入 `ws_id → 已打开实例` 适配层。与 [`Self::attach_hub`] 同款：重复注入
+    /// 只 warn，先到的那一份才是真正在用的。
+    pub fn attach_space_registry(&self, registry: &Arc<SpaceRegistry>) {
+        if self.space_registry.set(Arc::downgrade(registry)).is_err() {
+            tracing::warn!("space env already has a space registry; keeping the first one");
+        }
+    }
+
+    /// 已打开实例表；未注入或实例已回收时为 `None`。
+    ///
+    /// 这是会话模式唯一的晚绑定依赖：返回 `None` 表示装配尚未完成，调用方据此
+    /// 把宿主当成「不支持会话模式」，而不是自己造一条依赖。
+    pub fn space_registry(&self) -> Option<Arc<SpaceRegistry>> {
+        self.space_registry.get().and_then(Weak::upgrade)
     }
 
     /// 系统层 provider 文件的目录（最低优先层）。

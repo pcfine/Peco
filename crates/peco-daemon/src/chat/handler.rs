@@ -442,6 +442,7 @@ pub async fn stream_chat(
             spaces: &state.spaces,
             chat_runs: &state.chat_runs,
             limits: state.run_limits,
+            artifacts: None,
         },
         &ws_id,
         &conv,
