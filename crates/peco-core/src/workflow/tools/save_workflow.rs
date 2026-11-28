@@ -71,7 +71,7 @@ workflow:
 ---
 Optional Markdown documentation goes here.
 
-The workflow becomes immediately available for execute_workflow after creation."#
+After saving, the next execution uses the new definition. A run already in progress keeps the definition it started with."#
                 .to_string(),
             parameters: json!({
                 "type": "object",

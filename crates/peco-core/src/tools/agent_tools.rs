@@ -164,7 +164,7 @@ You are a code reviewer...
 
 Naming convention: names starting with '@' are reserved for built-in system agents (e.g., '@master'). Do NOT prefix user-created agents with '@'.
 
-The agent becomes immediately available for delegate_sub_agent after creation."#
+After saving, the next run of this agent uses the new agent.md. An instance that is already running keeps the version it started with."#
                 .to_string(),
             parameters: json!({
                 "type": "object",

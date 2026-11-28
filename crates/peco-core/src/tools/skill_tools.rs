@@ -231,7 +231,7 @@ impl ToolDyn for SaveSkill {
                 # Code Review Skill\n\
                 1. Read the code changes...\n\
                 \n\
-                The skill becomes immediately available after creation."
+                Saving takes effect the next time the skill is read. A turn that has already read it keeps what it loaded."
                 .to_string(),
             parameters: json!({
                 "type": "object",
