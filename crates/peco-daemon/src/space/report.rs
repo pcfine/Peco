@@ -37,6 +37,9 @@ use crate::db::workspaces;
 const REPORT_SUBDIR: &str = "dispatch";
 /// 文件名里任务描述的长度上限：够看清是什么任务，又不至于把目录撑乱。
 const SLUG_MAX_CHARS: usize = 24;
+/// 文件名里 task_id 的长度上限。24 的 slug + `__` + 64 + `.md` 共 93，
+/// 加临时文件的前后缀仍在 `NAME_MAX` 255 内。
+const TASK_ID_MAX_CHARS: usize = 64;
 /// 标题取任务描述第一行的长度上限。
 const TITLE_MAX_CHARS: usize = 80;
 /// 供后续迁移识别文件格式。
@@ -131,8 +134,8 @@ impl<'a> ReportBody<'a> {
 pub enum ReportError {
     #[error("report path is not a flat file inside the target workspace: {0}")]
     UnsafePath(PathBuf),
-    #[error("task id does not start with 8 hex characters: {0}")]
-    UnsafeTaskId(String),
+    #[error("task id cannot be used as a report file name segment: {0}")]
+    UnsafeTaskIdSegment(String),
     #[error("target workspace directory is gone: {0}")]
     TargetMissing(PathBuf),
     #[error("cannot write the dispatch report: {0}")]
@@ -183,27 +186,33 @@ pub fn path_of(meta: &ReportMeta) -> Result<PathBuf, ReportError> {
     Ok(path)
 }
 
-/// `<slug>__<task_id 前 8 位>.md`：小写 hex，可从 task_id 反查，且不含时间。
+/// `<slug>__<task_id>.md`：整段 task_id，可从文件名反查，且不含时间。
 fn file_name(meta: &ReportMeta) -> Result<String, ReportError> {
     Ok(format!(
         "{}__{}.md",
         slug_of(meta.prompt_digest.as_deref()),
-        task_id_prefix(&meta.task_id)?
+        id_segment(&meta.task_id)?
     ))
 }
 
-/// 文件名的 id 段：前 8 位必须是 ASCII hex。
+/// 文件名的 id 段：整段 task_id，白名单之外的字符一律拒绝，原样返回。
 ///
-/// 这一段直接进文件名，而 task_id 不是我们能信的输入 —— `abcd/../../../etc/x`
-/// 的前 8 位是 `abcd/...`，拼出来的路径会逃出报告目录。先把它规整成「只可能是
-/// 十六进制的一小段」，注入面在拼路径之前就不存在了；不合法是调用方的错，返回
-/// `Err` 而不是 panic。
-fn task_id_prefix(task_id: &str) -> Result<String, ReportError> {
-    let prefix: String = task_id.chars().take(8).collect();
-    if prefix.len() == 8 && prefix.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(prefix.to_ascii_lowercase())
+/// 这一段直接进文件名，而 task_id 不是我们能信的输入：`/`、`\`、`.` 与空白拼进
+/// 路径可以逃出报告目录或造出隐藏文件，所以只放行 ASCII 字母数字与 `-` / `_`，
+/// 注入面在拼路径之前就不存在了。
+///
+/// 不按 uuid 语法校验：task_id 的形态由外部台账给（`d_dispatches.task_id` 是
+/// TEXT），未知形态被判非法会让该任务的报告静默丢掉，比名字不好看严重得多。
+fn id_segment(task_id: &str) -> Result<String, ReportError> {
+    let usable = !task_id.is_empty()
+        && task_id.chars().count() <= TASK_ID_MAX_CHARS
+        && task_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if usable {
+        Ok(task_id.to_string())
     } else {
-        Err(ReportError::UnsafeTaskId(task_id.to_string()))
+        Err(ReportError::UnsafeTaskIdSegment(task_id.to_string()))
     }
 }
 
@@ -443,7 +452,7 @@ fn resolved_terminal_at(facts: &Facts<'_>) -> String {
 fn title_of(meta: &ReportMeta) -> String {
     match first_line(meta.prompt_digest.as_deref()) {
         Some(line) => line.chars().take(TITLE_MAX_CHARS).collect::<String>(),
-        None => format!("任务 {}", meta.task_id.chars().take(8).collect::<String>()),
+        None => format!("任务 {}", meta.task_id),
     }
 }
 
@@ -775,7 +784,10 @@ mod tests {
             .collect();
         assert_eq!(
             rel,
-            ["dispatch".to_string(), "修复登录__aabbccdd.md".to_string()],
+            [
+                "dispatch".to_string(),
+                "修复登录__aabbccdd-1111-2222-3333-444455556666.md".to_string()
+            ],
             "相对 work 根恰好两段：一层目录 + 文件名"
         );
         assert_eq!(
@@ -785,26 +797,63 @@ mod tests {
         );
     }
 
-    /// task_id 不是我们能信的输入：前 8 位不是十六进制就必须拒绝，而不是截一小段
-    /// 就拼进文件名 —— `abcd/...` 里的 `..` 足以让路径逃出报告目录。
+    /// task_id 不是我们能信的输入：含分隔符、`.` 或空白的整段 id 必须拒绝，而不是
+    /// 清洗一段就拼进文件名 —— `abcd/...` 里的 `..` 足以让路径逃出报告目录。
     #[test]
-    fn a_task_id_whose_prefix_is_not_hex_is_refused() {
+    fn a_task_id_with_path_characters_is_refused() {
+        let too_long = "a".repeat(TASK_ID_MAX_CHARS + 1);
         for task_id in [
             "../../../etc/passwd",
             "abcd/../../../etc/passwd",
-            "not-a-task-id",
-            "abcd",
+            "aabbccdd/../../../etc/passwd",
+            "aabbccdd\\..\\..\\evil",
+            "aabbccdd 1111",
+            " aabbccdd",
+            "aabbccdd\n1111",
+            "aabb/ccdd",
+            "..",
+            "",
             "ＡＢＣＤＥＦＧＨ",
+            too_long.as_str(),
         ] {
             let mut meta = meta("/tmp/spaces/research/work", Some("任务"));
             meta.task_id = task_id.to_string();
 
             assert!(
-                matches!(path_of(&meta), Err(ReportError::UnsafeTaskId(_))),
-                "{task_id} 不该被当成合法文件名：{:?}",
+                matches!(path_of(&meta), Err(ReportError::UnsafeTaskIdSegment(_))),
+                "{task_id:?} 不该被当成合法文件名：{:?}",
                 path_of(&meta)
             );
         }
+    }
+
+    #[test]
+    fn the_file_name_carries_the_whole_task_id() {
+        let meta = meta("/tmp/spaces/research/work", Some("修复登录"));
+        let name = path_of(&meta)
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(name, "修复登录__aabbccdd-1111-2222-3333-444455556666.md");
+    }
+
+    /// 32 位无横线的 hex 也是既有 id 形态：白名单不能只认带横线的 uuid。
+    #[test]
+    fn a_dashless_hex_task_id_is_accepted() {
+        let mut meta = meta("/tmp/spaces/research/work", Some("任务"));
+        meta.task_id = "aabbccdd111122223333444455556666".to_string();
+
+        assert_eq!(
+            path_of(&meta)
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "任务__aabbccdd111122223333444455556666.md"
+        );
     }
 
     /// 落点必须是「`dispatch` 下恰好一层普通文件」：`starts_with` 恒真、
@@ -898,6 +947,17 @@ mod tests {
         assert!(text.contains("## 派发指令"), "派发内容要能追溯");
         assert!(!text.contains("全文未留存"), "有全文就不得声明缺全文");
         assert!(!text.contains("## 错误"), "没有错误就不该有空段落");
+    }
+
+    #[test]
+    fn a_report_without_a_prompt_titles_itself_with_the_whole_task_id() {
+        let meta = meta("/tmp/spaces/research/work", None);
+        let text = render(&meta, &no_body());
+
+        assert!(
+            text.contains("# 任务 aabbccdd-1111-2222-3333-444455556666\n"),
+            "{text}"
+        );
     }
 
     /// 摘要不是全文：这一段的存在意义就是把「原文已不可考」写在读者眼前。

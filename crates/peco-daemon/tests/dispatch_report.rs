@@ -342,7 +342,7 @@ async fn the_terminal_report_lands_in_the_target_space() {
     assert_eq!(files.len(), 1, "终态必须留下一份报告：{files:?}");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        format!("重构登录流程__{}.md", &task.to_string()[..8]),
+        format!("重构登录流程__{task}.md"),
         "文件名由任务描述与 task_id 决定"
     );
     assert!(
@@ -495,7 +495,7 @@ async fn a_repeated_terminal_does_not_degrade_the_report() {
 }
 
 /// 文件名里的描述段只认台账：重订阅后的观察不再带 `prompt_digest`，若据观察写，
-/// 同一个任务会在同一目录里留下 `task__<id8>.md` 与真正的报告两份。
+/// 同一个任务会在同一目录里留下 `task__<task_id>.md` 与真正的报告两份。
 ///
 /// 变异点：`write_for_observation` 不回读台账 ⇒ 第二次写盘换了文件名，条数断言红。
 #[tokio::test]
@@ -526,7 +526,7 @@ async fn the_report_path_comes_from_the_ledger_not_the_observation() {
     assert_eq!(files.len(), 1, "同一任务只许一份报告：{files:?}");
     assert_eq!(
         files[0].file_name().unwrap().to_string_lossy(),
-        format!("同一个任务__{}.md", &task.to_string()[..8]),
+        format!("同一个任务__{task}.md"),
         "描述段来自台账，不随观察丢失"
     );
     let text = read(&files[0]);
