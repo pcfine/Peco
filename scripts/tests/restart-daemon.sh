@@ -393,6 +393,42 @@ boot_message_is_queued() {
   check_contains "boot message delivered" "$(restart_log)" "应说明消息已被消费"
 }
 
+# R8：收件人不存在必须在停服前拦住 —— 抄错一个字符的 ws_id 会让 daemon 永远投不出
+# 这条消息，而操作者看到的是一次成功的重启。
+boot_target_must_exist_in_the_db() {
+  install_release_elf
+  install_current_elf
+  local db="$FAKE_HOME/.peco-daemon/peco.db" out rc
+  python3 - "$db" <<'DBEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE workspaces (id TEXT PRIMARY KEY, deleted_at TEXT, work_dir TEXT)")
+c.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY)")
+c.execute("INSERT INTO workspaces VALUES ('ws_0123456789abcdef00000000000001',NULL,'/tmp')")
+c.execute("INSERT INTO workspaces VALUES ('ws_7777777777abcdef00000000000002','2026-01-01','/tmp')")
+c.commit()
+DBEOF
+
+  out="$(run_script -- --foreground --no-restart --todo "续作" --target ws_0123456789abcdef00000000000001 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "库里存在的空间应放行：$out"
+
+  out="$(run_script -- --foreground --no-restart --todo "续作" --target ws_0123456789abcdef0000000000000 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "少一个字符的 ws_id 必须失败：$out"
+  check_contains "did you mean ws_0123456789abcdef00000000000001" "$out" "必须把真 id 交回去"
+  check_no_file "$FAKE_HOME/.peco-daemon/boot/ws_0123456789abcdef0000000000000.md" "拦下时不得为坏 target 留下 boot 文件"
+
+  out="$(run_script -- --foreground --no-restart --todo "续作" --target ws_7777777777abcdef00000000000002 2>&1)"
+  rc=$?
+  check_ne 0 "$rc" "回收站里的空间必须失败：$out"
+  check_contains "recycle bin" "$out" "应说明是回收站导致"
+
+  out="$(run_script -- --foreground --no-restart --todo "续作" --target peco 2>&1)"
+  rc=$?
+  check_eq 0 "$rc" "保留空间不查库（首启时还没有行）：$out"
+}
+
 # R7：上游说装好了，但跑的不是 release 产物 → 自证必须失败（服务还在跑，故退出码 1）。
 self_check_catches_a_wrong_binary() {
   install_release_elf
@@ -681,6 +717,7 @@ ALL_TESTS=(
   deploy_timeout_is_budgeted_and_stop_timeout_is_gone
   service_and_port_guards
   todo_and_target_are_validated
+  boot_target_must_exist_in_the_db
   takeover_and_home_change_are_forwarded_to_install
   takeover_flags_are_not_forwarded_to_restart
 )

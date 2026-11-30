@@ -354,6 +354,65 @@ if [[ -n "$TODO_TEXT" || -n "$TODO_FILE" ]]; then
   BOOT_FILE="$DATA_HOME/boot/$BOOT_NAME"
 fi
 
+# boot 消息的收件人必须在库里存在。daemon 对 ws_ 前缀的文件名不做存在性检查就当成
+# 空间 id（boot.rs resolve_target），要到投递时才归类 Skipped —— 那时服务已经重启完，
+# 操作者看到的是一次成功的重启，消息却永远留在目录里等下一次启动。
+BOOT_DB="$DATA_HOME/peco.db"
+boot_target_verdict() {
+  python3 - "$BOOT_DB" "$TARGET" <<'PYQ'
+import sqlite3, sys
+db, target = sys.argv[1], sys.argv[2]
+try:
+    c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    if target.startswith("ws_"):
+        row = c.execute("SELECT deleted_at, work_dir FROM workspaces WHERE id=?", (target,)).fetchone()
+        if row is None:
+            # 抄错一个字符就会走到这里。按前 12 字符找同前缀的行，把真 id 交回去。
+            near = [r[0] for r in c.execute(
+                "SELECT id FROM workspaces WHERE id LIKE ?", (target[:12] + "%",))]
+            print("missing\t" + (near[0] if len(near) == 1 else ""))
+        elif row[0] is not None:
+            print("trashed\t")
+        else:
+            print("ok\t\t" + (row[1] or ""))
+    else:
+        hit = c.execute("SELECT 1 FROM conversations WHERE id=?", (target,)).fetchone()
+        print("ok\t" if hit else "missing\t")
+except Exception as exc:
+    print("error\t%s" % exc)
+PYQ
+}
+check_boot_target() {
+  [[ -n "$BOOT_FILE" ]] || return 0
+  # 保留空间由 bootstrap 打开，恒可投；此时库里可能还没有行。
+  [[ "$TARGET" == "peco" ]] && return 0
+  if [[ ! -r "$BOOT_DB" ]] || ! command -v python3 >/dev/null 2>&1; then
+    log_warn "boot target not verified: no readable $BOOT_DB (or no python3)"
+    return 0
+  fi
+  local verdict status suggest work_dir
+  verdict="$(boot_target_verdict)" || { log_warn "boot target not verified: query failed"; return 0; }
+  status="${verdict%%$'\t'*}"
+  suggest="$(printf '%s' "$verdict" | cut -f2)"
+  work_dir="$(printf '%s' "$verdict" | cut -f4)"
+  case "$status" in
+    ok)
+      [[ -z "$work_dir" || -d "$work_dir" ]] \
+        || die "--target $TARGET has no work_dir on disk ($work_dir); the daemon would skip it as WorkDirMissing"
+      ;;
+    missing)
+      if [[ -n "$suggest" ]]; then
+        die "--target $TARGET is not a space in $BOOT_DB; did you mean $suggest (copy it verbatim, do not retype)"
+      fi
+      die "--target $TARGET is not a space in $BOOT_DB; the daemon would keep this message forever"
+      ;;
+    trashed) die "--target $TARGET is in the recycle bin; the daemon would keep this message forever" ;;
+    *) log_warn "boot target not verified: $verdict" ;;
+  esac
+}
+
+check_boot_target
+
 # ── 分离策略 ──────────────────────────────────────────────────────────────
 # 要 stop/restart 的正是调用者可能所在的那个 cgroup：unit 没写 KillMode，缺省是
 # control-group，stop 会连 cgroup 里所有进程一起 SIGTERM。脚本若留在里面，会在
@@ -718,6 +777,13 @@ main() {
       while [[ "$SECONDS" -lt "$deadline" && -f "$BOOT_FILE" ]]; do sleep 1; done
     fi
     if [[ -f "$BOOT_FILE" ]]; then
+      # 「还排队」本身不说明原因；daemon 在投递处留了带原因的日志，抓回来给操作者。
+      if command -v journalctl >/dev/null 2>&1; then
+        local why
+        why="$(journalctl --user -u "$SERVICE.service" --no-pager --since "-3 min" 2>/dev/null \
+          | grep -F "peco_daemon::boot" | tail -3)"
+        [[ -n "$why" ]] && log "boot log says: $why"
+      fi
       log "boot message still queued (the daemon keeps it for the next start)"
     else
       log "boot message delivered (consumed by the daemon)"
