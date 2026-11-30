@@ -32,6 +32,7 @@ use super::machine_tool::{
     RETENTION_FULL, RETENTION_NONE, SOURCE_LEDGER, SOURCE_LIVE, TRUNCATED_LABEL, build_task,
     render_cancel, render_task_await, render_task_status, text_output,
 };
+use super::task_id::{TaskIdScope, resolve_task_id};
 use super::{Content, StringError, ToolDyn, ToolError};
 use crate::agent::{Agent, AgentError, MASTER_AGENT_NAME};
 use crate::config::{SystemConfig, system_config};
@@ -347,6 +348,15 @@ pub trait TaskLedger: Send + Sync {
         work_dir: &Path,
         task_id: &str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<LedgerOutput>, String>> + Send + 'a>>;
+
+    /// 该目录记过的全部终态 task_id，前缀解析的候选来源。
+    ///
+    /// 与 [`Self::find_terminal`] 守同一条纪律（只回终态行）：候选集合一旦宽于精确
+    /// 查找能命中的集合，前缀就会解析出一个随后报「不存在」的 id。
+    fn list_terminal_ids<'a>(
+        &'a self,
+        work_dir: &Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
 }
 
 /// 默认实现：读 `.workspace.json`、校验团队，再在阻塞线程池里 `WorkSpace::open`。
@@ -737,6 +747,37 @@ impl WorkspaceHub {
             }
             row => Ok(row.and_then(|row| snapshot_from_ledger(id, row))),
         }
+    }
+
+    /// 前缀解析的候选：本进程活 Hub ∪ 台账，两侧用同一个作用域键（目录）。
+    ///
+    /// 并集而非二选一：重启过的空间 Hub 里没有任何槽，而台账里有；活着的空间里
+    /// 也有台账才记得的终态任务。同一个 id 两边都在时只留一份，否则它会被自己
+    /// 变成一次假的歧义。
+    async fn candidate_task_ids(&self, dir: &Path) -> Result<Vec<TaskId>, WorkspaceToolError> {
+        let mut ids: Vec<TaskId> = match self.runtime_for(dir) {
+            Ok(runtime) => runtime.hub()?.list(&TaskFilter::default()).await?,
+            Err(WorkspaceToolError::NotOpen { .. }) if self.ledger.is_some() => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if let Some(ledger) = self.ledger.as_ref() {
+            let raw_ids = ledger
+                .list_terminal_ids(&canonical(dir))
+                .await
+                .map_err(WorkspaceToolError::Ledger)?;
+            // 台账里的 id 是文本列，历史行可能不是 uuid：这类行连精确查找都够不着
+            // （入参必须先过 uuid 解析），故不进候选。
+            for raw in raw_ids {
+                let Ok(uuid) = Uuid::parse_str(&raw) else {
+                    continue;
+                };
+                let id = TaskId(uuid);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// `action=output` 的取数：本进程的活任务优先，其次台账。
@@ -1783,7 +1824,7 @@ impl ToolDyn for InspectWorkspaceTask {
                     },
                     "task_id": {
                         "type": "string",
-                        "description": "The task id returned by dispatch_to_workspace."
+                        "description": "The task id returned by dispatch_to_workspace, or a unique prefix of it (at least 4 characters); an ambiguous prefix is an error listing every match."
                     },
                     "action": {
                         "type": "string",
@@ -1853,12 +1894,6 @@ impl ToolDyn for InspectWorkspaceTask {
                 ))
                 .into());
             }
-            let id = Uuid::parse_str(&parsed.task_id).map(TaskId).map_err(|_| {
-                ToolError::ToolCallError(Box::new(StringError(format!(
-                    "invalid task_id \"{}\": expected the uuid returned by dispatch_to_workspace",
-                    parsed.task_id
-                ))))
-            })?;
             let timeout = match parsed.timeout_secs {
                 Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Duration::from_secs(secs),
                 Some(secs) => {
@@ -1871,6 +1906,16 @@ impl ToolDyn for InspectWorkspaceTask {
 
             let dir = PathBuf::from(&parsed.dir);
             let hub = self.hub.upgrade().ok_or(WorkspaceToolError::HubGone)?;
+            let scope = format!("workspace '{}'", dir.display());
+            let id = resolve_task_id(
+                &parsed.task_id,
+                TaskIdScope {
+                    receipt: DISPATCH_ORIGIN,
+                    scope: &scope,
+                },
+                || async { hub.candidate_task_ids(&dir).await.map_err(ToolError::from) },
+            )
+            .await?;
 
             match action {
                 "status" => {
@@ -1955,6 +2000,7 @@ mod tests {
     use crate::machine::{
         HubConfig, MachineDescriptor, SinkError, Task, TaskId, TaskSink, TaskState,
     };
+    use crate::tools::task_id::EXAMPLE_TASK_ID;
     use crate::workspace::manifest::{MANIFEST_FILE, MANIFEST_FORMAT};
 
     fn test_config() -> SystemConfig {
@@ -2939,6 +2985,205 @@ mod tests {
         assert_eq!(cancel["state"], json!("completed"));
     }
 
+    /// 唯一前缀与完整 id 给出同一份报告。
+    #[tokio::test]
+    async fn inspect_workspace_task_resolves_a_unique_prefix() {
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let runtime = test_runtime();
+        let hub = Arc::new(WorkspaceHub::with_system_config(Arc::new(test_config())));
+        let dir = tempfile::tempdir().unwrap();
+        hub.insert_for_test(dir.path(), fake_handle("alice", agent, runtime.clone()));
+        let receipt = hub
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
+            .await
+            .expect("dispatch");
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+        let args = |task_id: String| json!({ "dir": receipt.workspace, "task_id": task_id, "action": "status" });
+
+        let full = report_json(&inspect_text(&tool, args(receipt.task_id.clone())).await);
+        let prefix: String = receipt.task_id.chars().take(8).collect();
+        let short = report_json(&inspect_text(&tool, args(prefix)).await);
+
+        assert_eq!(short, full, "前缀与完整 id 必须给出同一份报告");
+        assert_eq!(short["task"]["task_id"], json!(receipt.task_id));
+        assert_eq!(short["task"]["state"], json!("completed"));
+    }
+
+    /// 台账侧：目录作用域内的唯一前缀解析成功，别的目录的同前缀不参与比较。
+    #[tokio::test]
+    async fn a_closed_workspace_resolves_a_prefix_from_its_own_ledger_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let id = TaskId(
+            Uuid::parse_str("81176edc-6d80-498e-b33a-bda4903084ac").expect("valid fixed uuid"),
+        );
+        let twin = TaskId(
+            Uuid::parse_str("81176edc-1111-2222-3333-444455556666").expect("valid fixed uuid"),
+        );
+        let ledger =
+            FakeLedger::with_row(dir.path(), ledger_row(id, "completed", Some("正文"), None));
+        ledger.insert(
+            elsewhere.path(),
+            ledger_row(twin, "completed", Some("别的空间"), None),
+        );
+        let hub = unopened_hub(ledger);
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+
+        let report = report_json(
+            &inspect_text(
+                &tool,
+                json!({
+                    "dir": dir.path().display().to_string(),
+                    "task_id": "81176edc",
+                    "action": "status"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(report["task"]["task_id"], json!(id.to_string()));
+        assert_eq!(report["task"]["source"], json!("ledger"));
+        assert_eq!(report["task"]["output"], json!("正文"));
+    }
+
+    /// 命中多条：报歧义、列出全部完整 id、一个都不挑。
+    #[tokio::test]
+    async fn an_ambiguous_prefix_lists_every_match_and_picks_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = TaskId(
+            Uuid::parse_str("81176edc-6d80-498e-b33a-bda4903084ac").expect("valid fixed uuid"),
+        );
+        let second = TaskId(
+            Uuid::parse_str("81176edc-1111-2222-3333-444455556666").expect("valid fixed uuid"),
+        );
+        let ledger =
+            FakeLedger::with_row(dir.path(), ledger_row(first, "completed", Some("一"), None));
+        ledger.insert(
+            dir.path(),
+            ledger_row(second, "completed", Some("二"), None),
+        );
+        let hub = unopened_hub(ledger);
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+
+        let err = tool
+            .call(
+                json!({
+                    "dir": dir.path().display().to_string(),
+                    "task_id": "81176edc",
+                    "action": "status"
+                })
+                .to_string(),
+            )
+            .await
+            .expect_err("an ambiguous prefix must not pick a task");
+        let message = err.to_string();
+        assert!(
+            message.contains("ambiguous task_id \"81176edc\""),
+            "{message}"
+        );
+        assert!(message.contains("2 matches"), "{message}");
+        assert!(message.contains(&first.to_string()), "{message}");
+        assert!(message.contains(&second.to_string()), "{message}");
+        assert!(message.contains("use more characters"), "{message}");
+    }
+
+    /// 同一条任务既在活 Hub 也在台账：并集去重之后仍是唯一命中。
+    #[tokio::test]
+    async fn a_task_in_both_the_hub_and_the_ledger_stays_unambiguous() {
+        let (agent, _provider) = scripted_agent(vec![completed("done")]);
+        let dir = tempfile::tempdir().unwrap();
+        let ledger: Arc<FakeLedger> = Arc::new(FakeLedger::default());
+        let hub = Arc::new(
+            WorkspaceHub::with_system_config(Arc::new(test_config()))
+                .with_ledger(Arc::clone(&ledger) as Arc<dyn TaskLedger>),
+        );
+        hub.insert_for_test(dir.path(), fake_handle("alice", agent, test_runtime()));
+        let receipt = hub
+            .dispatch(
+                dir.path(),
+                "hi",
+                true,
+                None,
+                Some(5),
+                DispatchMode::Task,
+                None,
+            )
+            .await
+            .expect("dispatch");
+        let id = TaskId(receipt.task_id.parse().expect("task id"));
+        ledger.insert(dir.path(), ledger_row(id, "completed", Some("done"), None));
+
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+        let prefix: String = receipt.task_id.chars().take(8).collect();
+        let report = report_json(
+            &inspect_text(
+                &tool,
+                json!({
+                    "dir": receipt.workspace,
+                    "task_id": prefix,
+                    "action": "status"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(report["task"]["task_id"], json!(id.to_string()));
+        assert_eq!(report["task"]["source"], json!("live"));
+    }
+
+    /// 过短与无命中的前缀都被拒，文案回显长度下限与完整 id 的形态。
+    #[tokio::test]
+    async fn prefix_errors_name_the_minimum_length_and_the_full_id_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TaskId(
+            Uuid::parse_str("0f0f0f0f-1111-2222-3333-444455556666").expect("valid fixed uuid"),
+        );
+        let ledger =
+            FakeLedger::with_row(dir.path(), ledger_row(id, "completed", Some("正文"), None));
+        let hub = unopened_hub(ledger);
+        let tool = InspectWorkspaceTask::new(Arc::downgrade(&hub));
+        let call = |task_id: &str| {
+            tool.call(
+                json!({
+                    "dir": dir.path().display().to_string(),
+                    "task_id": task_id,
+                    "action": "status"
+                })
+                .to_string(),
+            )
+        };
+
+        for raw in ["", "   ", "811"] {
+            let err = call(raw)
+                .await
+                .expect_err("a short prefix must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains("at least 4 characters"),
+                "the message must name the minimum: {message}"
+            );
+            assert!(
+                message.contains(EXAMPLE_TASK_ID),
+                "the message must show the shape of a full id: {message}"
+            );
+        }
+
+        let err = call("ffffffff").await.expect_err("no task carries it");
+        let message = err.to_string();
+        assert!(
+            message.contains("invalid task_id \"ffffffff\""),
+            "{message}"
+        );
+        assert!(message.contains("copy the full id verbatim"), "{message}");
+        assert!(message.contains(EXAMPLE_TASK_ID), "{message}");
+    }
+
     #[tokio::test]
     async fn inspect_workspace_task_cancel_stops_a_running_task() {
         let (agent, entered, _release) = gated_master_agent();
@@ -3103,6 +3348,21 @@ mod tests {
                     result_digest: row.result_digest.clone(),
                 });
             Box::pin(async move { Ok(hit) })
+        }
+
+        fn list_terminal_ids<'a>(
+            &'a self,
+            work_dir: &Path,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            let ids: Vec<String> = self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(dir, row)| dir == work_dir && row.terminal_at.is_some())
+                .map(|(_, row)| row.task_id.clone())
+                .collect();
+            Box::pin(async move { Ok(ids) })
         }
     }
 
@@ -3923,6 +4183,14 @@ mod tests {
                 _work_dir: &Path,
                 _task_id: &str,
             ) -> Pin<Box<dyn Future<Output = Result<Option<LedgerOutput>, String>> + Send + 'a>>
+            {
+                Box::pin(async move { Err("database is locked".to_string()) })
+            }
+
+            fn list_terminal_ids<'a>(
+                &'a self,
+                _work_dir: &Path,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>
             {
                 Box::pin(async move { Err("database is locked".to_string()) })
             }

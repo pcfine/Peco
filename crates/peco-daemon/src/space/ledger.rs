@@ -103,6 +103,26 @@ impl TaskLedger for SqliteTaskLedger {
             }))
         })
     }
+
+    fn list_terminal_ids<'a>(
+        &'a self,
+        work_dir: &Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        let work_dir = work_dir.to_string_lossy().into_owned();
+        Box::pin(async move {
+            // 作用域键与 `find_terminal` 一致（目录），否则跨目录同前缀会被算成歧义。
+            // `target_work_dir` 上没有索引，扫描上界是台账行数（一行一次派发）。
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT DISTINCT task_id FROM d_dispatches \
+                 WHERE target_work_dir = ? AND terminal_at IS NOT NULL",
+            )
+            .bind(work_dir)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows.into_iter().map(|(task_id,)| task_id).collect())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +225,24 @@ mod tests {
                 .is_none(),
             "别的目录的行不属于这个空间"
         );
+    }
+
+    /// 候选列表与 `find_terminal` 同作用域同纪律：只终态行、只本目录。
+    ///
+    /// 变异点：去掉 `terminal_at IS NOT NULL` ⇒ 在飞那条混进候选；
+    /// 去掉 `target_work_dir` 条件 ⇒ 别的目录那条混进来，前缀解析会跨空间报歧义。
+    #[tokio::test]
+    async fn the_candidate_query_lists_the_terminal_ids_of_that_work_dir() {
+        let (pool, _dir) = test_pool().await;
+        seed(&pool, "t_done", "/tmp/a", "completed", true).await;
+        seed(&pool, "t_twin", "/tmp/a", "completed", true).await;
+        seed(&pool, "t_running", "/tmp/a", "working", false).await;
+        seed(&pool, "t_elsewhere", "/tmp/b", "completed", true).await;
+        let ledger = SqliteTaskLedger::new(pool);
+
+        let mut ids = ledger.list_terminal_ids(Path::new("/tmp/a")).await.unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["t_done".to_string(), "t_twin".to_string()]);
     }
 
     /// orphan 行带 `terminal_at`，必须能查到并原样带出状态串：

@@ -215,6 +215,81 @@ async fn the_terminal_body_is_stored_beyond_the_digest_cap() {
     );
 }
 
+/// 前缀在真库上按目录作用域解析：别的目录的行、未终态的行都不进候选。
+///
+/// 变异点：SQL 去掉 `target_work_dir` 条件 ⇒ 第一次查询从唯一命中变成歧义；
+/// 去掉 `terminal_at IS NOT NULL` ⇒ 在飞的行混进候选，同样变成歧义。
+#[tokio::test]
+async fn a_prefix_resolves_through_the_ledger_of_that_directory_only() {
+    let env = new_env(&["research"]).await;
+    let (ws_id, target_dir) = open_space(&env, "prefix-lookup").await;
+    let (other_ws, other_dir) = open_space(&env, "prefix-elsewhere").await;
+    let done = Uuid::parse_str("81176edc-6d80-498e-b33a-bda4903084ac").expect("fixed uuid");
+    let twin = Uuid::parse_str("81176edc-1111-2222-3333-444455556666").expect("fixed uuid");
+    let flying = Uuid::parse_str("81176edc-9999-8888-7777-666655554444").expect("fixed uuid");
+
+    let completed = |output: &'static str| SeededRow {
+        state: "completed",
+        digest: Some("摘要"),
+        output: Some(output),
+        terminal: true,
+    };
+    seed_row(
+        &env,
+        &ws_id,
+        &target_dir,
+        &done.to_string(),
+        completed("台账正文"),
+    )
+    .await;
+    seed_row(
+        &env,
+        &other_ws,
+        &other_dir,
+        &twin.to_string(),
+        completed("别的空间"),
+    )
+    .await;
+    seed_row(
+        &env,
+        &ws_id,
+        &target_dir,
+        &flying.to_string(),
+        SeededRow {
+            state: "working",
+            digest: None,
+            output: None,
+            terminal: false,
+        },
+    )
+    .await;
+
+    let prefix = &done.to_string()[..8];
+    let report = inspect(&env, &target_dir, prefix, "status")
+        .await
+        .expect("a unique prefix must resolve");
+    assert_eq!(report["task"]["task_id"], json!(done.to_string()));
+    assert_eq!(report["task"]["source"], json!("ledger"));
+    assert_eq!(report["task"]["output"], json!("台账正文"));
+
+    // 同目录再落一条同前缀的终态行：不猜，列出全部候选取代「挑一个」。
+    let second = Uuid::parse_str("81176edc-aaaa-bbbb-cccc-ddddeeeeffff").expect("fixed uuid");
+    seed_row(
+        &env,
+        &ws_id,
+        &target_dir,
+        &second.to_string(),
+        completed("第二份"),
+    )
+    .await;
+    let err = inspect(&env, &target_dir, prefix, "status")
+        .await
+        .expect_err("an ambiguous prefix must not pick a task");
+    assert!(err.contains("ambiguous task_id"), "{err}");
+    assert!(err.contains(&done.to_string()), "{err}");
+    assert!(err.contains(&second.to_string()), "{err}");
+}
+
 /// 读取侧：本进程的 Hub 不认识这条任务时，从台账取回全文 —— 分页取完再拼回来。
 ///
 /// 判别力来自三处：三段标记分别落在头 / 中 / 尾（8KB 尾窗只拿得到尾段）、按

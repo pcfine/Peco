@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::deps::AgentAccess;
+use super::task_id::{TaskIdScope, resolve_task_id};
 use super::{Content, StringError, ToolDyn, ToolError};
 use crate::agent::hooks::MAX_DIGEST_CHARS;
 use crate::artifacts::{
@@ -27,8 +28,8 @@ use crate::artifacts::{
 use crate::machine::agent::ARTIFACT_DECL_TAG;
 use crate::machine::runtime::{RuntimeError, validate_agent_name};
 use crate::machine::{
-    MachineError, MachineRuntime, TaggedJson, Task, TaskContext, TaskError, TaskHub, TaskId,
-    TaskSnapshot, TaskSource, TaskState,
+    MachineError, MachineRuntime, TaggedJson, Task, TaskContext, TaskError, TaskFilter, TaskHub,
+    TaskId, TaskSnapshot, TaskSource, TaskState,
 };
 
 /// 单次调用最多提交的任务数：再多就该分多次调用，模型预算才可见。
@@ -427,6 +428,22 @@ impl InspectMachineTask {
     pub fn new(runtime: Weak<MachineRuntime>) -> Self {
         Self { runtime }
     }
+
+    fn hub(&self) -> Result<Arc<TaskHub>, ToolError> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| tool_error("machine runtime is gone (workspace dropped)".to_string()))?;
+        runtime.hub().map_err(|err| tool_error(err.to_string()))
+    }
+
+    /// 前缀解析的候选：活跃槽 ∪ Store。作用域是这个空间自己的 Hub，故不需要过滤。
+    async fn candidate_ids(&self) -> Result<Vec<TaskId>, ToolError> {
+        self.hub()?
+            .list(&TaskFilter::default())
+            .await
+            .map_err(|err| tool_error(format!("machine hub is unavailable: {err}")))
+    }
 }
 
 impl ToolDyn for InspectMachineTask {
@@ -456,7 +473,7 @@ impl ToolDyn for InspectMachineTask {
                     },
                     "task_id": {
                         "type": "string",
-                        "description": "The task id returned by run_machine_task. Required for both actions."
+                        "description": "The task id returned by run_machine_task, or a unique prefix of it (at least 4 characters). Required for both actions."
                     }
                 }
             }),
@@ -478,17 +495,16 @@ impl ToolDyn for InspectMachineTask {
             let raw = parsed
                 .task_id
                 .ok_or_else(|| tool_error(format!("task_id is required for action={action}")))?;
-            let id = Uuid::parse_str(&raw).map_err(|_| {
-                tool_error(format!(
-                    "invalid task_id \"{raw}\": expected the uuid returned by run_machine_task"
-                ))
-            })?;
-            let id = TaskId(id);
-
-            let runtime = self.runtime.upgrade().ok_or_else(|| {
-                tool_error("machine runtime is gone (workspace dropped)".to_string())
-            })?;
-            let hub = runtime.hub().map_err(|err| tool_error(err.to_string()))?;
+            let id = resolve_task_id(
+                &raw,
+                TaskIdScope {
+                    receipt: ORIGIN_LABEL,
+                    scope: "this workspace",
+                },
+                || self.candidate_ids(),
+            )
+            .await?;
+            let hub = self.hub()?;
 
             if action == "status" {
                 let snapshot = hub
@@ -1339,6 +1355,7 @@ mod tests {
     };
     use crate::artifacts::ARTIFACT_MARKER;
     use crate::machine::{Artifact, ArtifactId, HubConfig, OutputView, Progress, TaskFilter};
+    use crate::tools::task_id::{EXAMPLE_TASK_ID, MIN_PREFIX_CHARS};
 
     const BUDGET: Duration = Duration::from_secs(5);
 
@@ -1738,6 +1755,69 @@ mod tests {
             assert!(decls.is_empty());
         })
         .await;
+    }
+
+    /// 前缀下限就是 4：边界上能解析，报告与完整 id 逐字节相同。
+    #[tokio::test]
+    async fn a_unique_prefix_reads_the_same_task_as_the_full_id() {
+        within_budget(async {
+            let runtime = test_runtime();
+            let tool = runner(&[("worker", scripted_agent_named("hello"))], &runtime);
+            let (value, _) = run_json(&tool, one_task("worker")).await;
+            let id = task_id_of(&value["results"][0]["task_id"]);
+
+            let inspect = InspectMachineTask::new(Arc::downgrade(&runtime));
+            let (full, _) = inspect_json(
+                &inspect,
+                json!({ "action": "status", "task_id": id.to_string() }),
+            )
+            .await
+            .expect("the full id resolves");
+            let prefix: String = id.to_string().chars().take(MIN_PREFIX_CHARS).collect();
+            let (short, _) =
+                inspect_json(&inspect, json!({ "action": "status", "task_id": prefix }))
+                    .await
+                    .expect("a unique prefix resolves the same task");
+
+            assert_eq!(short, full, "前缀与完整 id 必须给出同一份报告");
+            assert_eq!(short["task"]["task_id"], json!(id.to_string()));
+        })
+        .await;
+    }
+
+    /// 短于下限的入参在枚举之前就拒：runtime 已经没了也照样先报长度。
+    #[tokio::test]
+    async fn a_short_prefix_is_rejected_before_any_enumeration() {
+        let tool = InspectMachineTask::new(Weak::new());
+        for raw in ["", "   ", "811", " 811 "] {
+            let err = inspect_json(&tool, json!({ "action": "status", "task_id": raw }))
+                .await
+                .expect_err("a prefix shorter than the minimum must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains("at least 4 characters"),
+                "the message must name the minimum: {message}"
+            );
+            assert!(
+                message.contains(EXAMPLE_TASK_ID),
+                "the message must show the shape of a full id: {message}"
+            );
+            assert!(
+                !message.contains("runtime is gone"),
+                "a short prefix must be rejected without touching the runtime: {message}"
+            );
+        }
+
+        let err = inspect_json(
+            &tool,
+            json!({ "action": "status", "task_id": "81176edc-6d80-498e-b33a-bda4903084ac" }),
+        )
+        .await
+        .expect_err("the exact path still needs the runtime");
+        assert_eq!(
+            err.to_string(),
+            "machine runtime is gone (workspace dropped)"
+        );
     }
 
     #[tokio::test]
@@ -2573,11 +2653,13 @@ mod tests {
 
             let error = inspect_json(&inspect, json!({ "action": "status", "task_id": "nope" }))
                 .await
-                .expect_err("a task id must be a uuid");
-            assert_eq!(
-                error.to_string(),
-                "invalid task_id \"nope\": expected the uuid returned by run_machine_task"
+                .expect_err("a task id must be a uuid or a unique prefix");
+            let message = error.to_string();
+            assert!(
+                message.starts_with("invalid task_id \"nope\":"),
+                "{message}"
             );
+            assert!(message.contains("copy the full id verbatim"), "{message}");
         })
         .await;
     }

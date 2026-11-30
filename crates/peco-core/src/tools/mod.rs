@@ -15,6 +15,7 @@ mod schedule_tools;
 mod shell;
 mod skill_tools;
 mod sub_agent;
+mod task_id;
 mod tool_factory;
 mod tool_register;
 mod web_search;
