@@ -1,12 +1,13 @@
-// MCP tab：卡片列表（状态 / transport / 地址）+ 表单化新增。
-// 新增走 NewMcpDialog（与 webui 的 MCP 新建弹窗同构），按钮即唯一入口。
+// MCP tab：卡片列表（状态 / transport / 地址）+ 表单化新增/编辑。
+// 点卡片打开 McpServerDialog 编辑态（预填当前配置即「配置显示」），「＋ 添加MCP」
+// 打开同一弹窗的新建态；「试连」是压在卡上的独立操作，不触发打开。
 
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { CardGrid, EntityCard } from "@/components/common/CardGrid";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
-import { NewMcpDialog } from "@/components/teams/NewMcpDialog";
+import { McpServerDialog } from "@/components/teams/McpServerDialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { testMcpServer } from "@/api/mcp";
@@ -82,6 +83,7 @@ interface ServerCardProps {
   disabled: boolean;
   line: { ok: boolean; text: string } | null;
   onTest: () => void;
+  onOpen: () => void;
 }
 
 function ServerCard({
@@ -91,16 +93,28 @@ function ServerCard({
   disabled,
   line,
   onTest,
+  onOpen,
 }: ServerCardProps) {
   const summary = summarize(config);
 
   return (
     <EntityCard
+      // 卡本体是「打开编辑」，与 skills 卡同手法。
+      onClick={onOpen}
       // 与 skills 卡同一节奏：只有两行内容时，132px 的默认高度会留出 58px 空白。
       className="h-full min-h-[90px]"
       actions={
         // 试连一次要真起进程 / 打网络：并发的第二个没有意义。
-        <Button variant="ghost" size="xs" disabled={disabled} onClick={onTest}>
+        <Button
+          variant="ghost"
+          size="xs"
+          disabled={disabled}
+          onClick={(event) => {
+            // 试连是压在卡上的一层：点它不该顺带打开编辑弹窗。
+            event.stopPropagation();
+            onTest();
+          }}
+        >
           {testing ? "试连中…" : "试连"}
         </Button>
       }
@@ -162,6 +176,8 @@ function ServerCard({
 export function TeamMcpTab({ scope }: { scope: ResourceScope }) {
   const config = useMcpConfig(scope);
   const [adding, setAdding] = useState(false);
+  /** 正在编辑的 server 名（点卡片打开）；与 adding 实践中互斥。 */
+  const [editing, setEditing] = useState<string | null>(null);
 
   const test = useMutation({
     mutationFn: (name: string) => testMcpServer(scope, name),
@@ -216,15 +232,26 @@ export function TeamMcpTab({ scope }: { scope: ResourceScope }) {
                 test.variables === name ? testLine(test.data, test.error) : null
               }
               onTest={() => test.mutate(name)}
+              onOpen={() => setEditing(name)}
             />
           ))}
         </CardGrid>
       )}
-      <NewMcpDialog
+      <McpServerDialog
         scope={scope}
         config={mcpConfig}
-        open={adding}
-        onOpenChange={setAdding}
+        open={adding || editing !== null}
+        editing={
+          editing !== null
+            ? { name: editing, value: mcpConfig.mcpServers[editing] }
+            : null
+        }
+        onOpenChange={(open) => {
+          if (!open) {
+            setAdding(false);
+            setEditing(null);
+          }
+        }}
       />
     </div>
   );

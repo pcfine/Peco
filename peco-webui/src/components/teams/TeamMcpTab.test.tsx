@@ -174,7 +174,7 @@ describe("团队 MCP tab 装配", () => {
     ).toBeInTheDocument();
   });
 
-  it("卡片摆出状态 / transport / 地址 / 超时与重试，整张卡不是按钮", async () => {
+  it("卡片摆出状态 / transport / 地址 / 超时与重试，点卡片打开编辑弹窗", async () => {
     servers = {
       filesystem: {
         transport: "stdio",
@@ -204,9 +204,12 @@ describe("团队 MCP tab 装配", () => {
     expect(screen.getAllByText("已启用")).toHaveLength(2);
     expect(screen.getByText("已停用")).toBeInTheDocument();
 
-    // 卡不进编辑器：没有「返回列表」，也没有把整张卡做成按钮。
+    // 卡可点开编辑（弹窗，不是内嵌页）：没有「返回列表」，但整张卡是按钮。
     expect(screen.queryByRole("button", { name: /返回列表/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /filesystem/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /filesystem/ }));
+    expect(
+      await screen.findByText("编辑 MCP server「filesystem」"),
+    ).toBeInTheDocument();
   });
 
   it("配置缺字段或不是对象时卡片照常渲染", async () => {
@@ -348,5 +351,174 @@ describe("团队 MCP tab 装配", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/可以直接粘一份/)).toBeNull();
     expect(screen.getByRole("button", { name: "＋ 添加MCP" })).toBeEnabled();
+  });
+
+  it("点卡片打开编辑弹窗，预填当前配置且名称只读", async () => {
+    servers = {
+      filesystem: {
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@mcp/filesystem"],
+        env: { API_KEY: "secret" },
+        timeoutSecs: 45,
+        maxRetries: 5,
+      },
+    };
+    renderTab();
+
+    fireEvent.click(await screen.findByRole("button", { name: /filesystem/ }));
+    expect(
+      await screen.findByText("编辑 MCP server「filesystem」"),
+    ).toBeInTheDocument();
+
+    // 名称固定为原键、只读（agent 按名引用，改名会让引用失效）。
+    const name = screen.getByLabelText("名称") as HTMLInputElement;
+    expect(name.value).toBe("filesystem");
+    expect(name).toBeDisabled();
+
+    // 其余字段逐项预填回表单。
+    expect(
+      (screen.getByLabelText("命令（必填）") as HTMLInputElement).value,
+    ).toBe("npx");
+    expect(
+      (screen.getByLabelText("参数（每行一个）") as HTMLTextAreaElement).value,
+    ).toBe("-y\n@mcp/filesystem");
+    expect(
+      (
+        screen.getByLabelText("环境变量（KEY=VALUE，每行一个）") as HTMLTextAreaElement
+      ).value,
+    ).toBe("API_KEY=secret");
+    expect(
+      (screen.getByLabelText("超时（秒）") as HTMLInputElement).value,
+    ).toBe("45");
+    expect(
+      (screen.getByLabelText("最大重试次数") as HTMLInputElement).value,
+    ).toBe("5");
+  });
+
+  it("编辑保存只动这一项，保留其它 server、顶层 extra 与该 server 的额外字段", async () => {
+    const whole = {
+      mcpServers: {
+        filesystem: {
+          transport: "stdio",
+          command: "npx",
+          description: "文件读写",
+          timeoutSecs: 30,
+          maxRetries: 3,
+        },
+        docs: { transport: "sse", url: "https://example.com/sse" },
+      },
+      settings: { log: true },
+    };
+    get.mockImplementation(async (url: string) => {
+      if (url === "/mcp") return { data: whole };
+      throw new Error(`unexpected GET ${url}`);
+    });
+    renderTab();
+
+    fireEvent.click(await screen.findByRole("button", { name: /filesystem/ }));
+    await screen.findByText("编辑 MCP server「filesystem」");
+    fireEvent.change(screen.getByLabelText("命令（必填）"), {
+      target: { value: "uvx" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect(put.mock.calls[0][0]).toBe("/mcp");
+    expect(put.mock.calls[0][1]).toEqual({
+      settings: { log: true },
+      mcpServers: {
+        filesystem: {
+          description: "文件读写",
+          transport: "stdio",
+          enabled: true,
+          command: "uvx",
+          args: [],
+          env: {},
+          timeoutSecs: 30,
+          maxRetries: 3,
+        },
+        docs: { transport: "sse", url: "https://example.com/sse" },
+      },
+    });
+    expect(put.mock.calls[0][2]).toEqual(SCOPE);
+  });
+
+  it("编辑时把 transport 从 stdio 切到 sse，提交不残留 command/args/env", async () => {
+    servers = {
+      filesystem: {
+        transport: "stdio",
+        command: "npx",
+        args: ["-y"],
+        env: { A: "b" },
+      },
+    };
+    renderTab();
+
+    fireEvent.click(await screen.findByRole("button", { name: /filesystem/ }));
+    await screen.findByText("编辑 MCP server「filesystem」");
+
+    // Radix Select 用键盘开（jsdom 不认指针事件），再点选 sse。
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "传输类型" }), {
+      key: "Enter",
+    });
+    const options = await screen.findAllByRole("option");
+    fireEvent.click(options[1]); // sse（远程 SSE）
+
+    fireEvent.change(screen.getByLabelText("URL（必填）"), {
+      target: { value: "http://x/mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    const saved = (
+      put.mock.calls[0][1] as { mcpServers: Record<string, Record<string, unknown>> }
+    ).mcpServers.filesystem;
+    expect(saved).toEqual({
+      transport: "sse",
+      enabled: true,
+      url: "http://x/mcp",
+      headers: {},
+      timeoutSecs: 30,
+      maxRetries: 3,
+    });
+    expect(saved.command).toBeUndefined();
+    expect(saved.args).toBeUndefined();
+    expect(saved.env).toBeUndefined();
+  });
+
+  it("配置不是对象时点卡片照常打开编辑弹窗，以默认值预填", async () => {
+    servers = { broken: 42 };
+    renderTab();
+
+    fireEvent.click(await screen.findByRole("button", { name: /broken/ }));
+    expect(
+      await screen.findByText("编辑 MCP server「broken」"),
+    ).toBeInTheDocument();
+    // 缺字段回退默认：stdio、命令空 → 必填没填，保存不可点。
+    expect(
+      (screen.getByLabelText("命令（必填）") as HTMLInputElement).value,
+    ).toBe("");
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+  });
+
+  it("点「试连」不打开编辑弹窗", async () => {
+    post.mockResolvedValue({
+      data: {
+        success: true,
+        server: "filesystem",
+        transport: "stdio",
+        tool_count: 1,
+        tools: ["read_file"],
+        message: "connected",
+        duration_ms: 5,
+      },
+    });
+    renderTab();
+
+    fireEvent.click((await testButtons())[0]);
+
+    expect(await screen.findByText("连接成功 · 1 个工具 · 5ms")).toBeInTheDocument();
+    expect(screen.queryByText(/编辑 MCP server/)).toBeNull();
   });
 });
