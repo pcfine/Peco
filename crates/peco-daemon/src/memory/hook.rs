@@ -28,6 +28,15 @@ use super::config::MemoryConfig;
 /// 把连接与内存一起钉住。到点放弃本轮，下一条消息照常触发新的提取。
 const ANALYZE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 写前抑制检索的条数与截断预算。
+///
+/// 检索发生在后台 spawn 内，多一次查询不碰轮次边界；查询太长既拖慢检索也
+/// 稀释相似度，snippet 太长则挤占 Flash 的输入窗口 —— 抑制上下文只需「认出
+/// 这条已记过」，不需要全文。
+const SUPPRESS_TOP_K: usize = 10;
+const SUPPRESS_QUERY_CHARS: usize = 2000;
+const SUPPRESS_SNIPPET_CHARS: usize = 300;
+
 /// 记忆提取写路径。
 pub struct MemoryExtractionHook {
     km: Arc<KnowledgeManager>,
@@ -89,6 +98,44 @@ impl MemoryExtractionHook {
         Some(dialogue)
     }
 
+    /// 写前检索既有记忆，作为提取器的抑制上下文（防自强化循环的关键一步：
+    /// 提取器看不到库里已有什么，就会把已解决的事项重新记成「仍缺」）。
+    ///
+    /// 失败（库未建 / 检索故障）降级为空上下文 —— warn 后继续，非致命：
+    /// 少的是刹车，不该阻断本轮提取。
+    async fn existing_memories(
+        km: &KnowledgeManager,
+        config: &MemoryConfig,
+        ws_id: &str,
+        dialogue: &str,
+    ) -> Vec<String> {
+        // 按字符截断：按字节截会把一个汉字劈成两半。
+        let query: String = dialogue.chars().take(SUPPRESS_QUERY_CHARS).collect();
+        match km.search_kb(&config.kb_name, &query, SUPPRESS_TOP_K).await {
+            Ok(hits) => hits
+                .iter()
+                .map(|hit| {
+                    hit.snippet
+                        .chars()
+                        .take(SUPPRESS_SNIPPET_CHARS)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|snippet| !snippet.is_empty())
+                .collect(),
+            Err(e) => {
+                warn!(
+                    ws_id = %ws_id,
+                    kb = %config.kb_name,
+                    error = %e,
+                    "pre-write memory search failed; extraction continues without suppression context"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     /// 提取 + 写入（`on_turn_complete` 的 spawn 体）。
     async fn write_facts(
         km: &KnowledgeManager,
@@ -97,21 +144,25 @@ impl MemoryExtractionHook {
         ws_id: &str,
         dialogue: String,
     ) {
-        let facts = match tokio::time::timeout(ANALYZE_TIMEOUT, analyzer.analyze(&dialogue)).await {
-            Ok(Ok(facts)) => facts,
-            Ok(Err(e)) => {
-                warn!(ws_id = %ws_id, error = %e, "memory extraction failed (non-fatal)");
-                return;
-            }
-            Err(_) => {
-                warn!(
-                    ws_id = %ws_id,
-                    timeout_secs = ANALYZE_TIMEOUT.as_secs(),
-                    "memory extraction timed out (non-fatal)"
-                );
-                return;
-            }
-        };
+        let existing = Self::existing_memories(km, config, ws_id, &dialogue).await;
+        let facts =
+            match tokio::time::timeout(ANALYZE_TIMEOUT, analyzer.analyze(&dialogue, &existing))
+                .await
+            {
+                Ok(Ok(facts)) => facts,
+                Ok(Err(e)) => {
+                    warn!(ws_id = %ws_id, error = %e, "memory extraction failed (non-fatal)");
+                    return;
+                }
+                Err(_) => {
+                    warn!(
+                        ws_id = %ws_id,
+                        timeout_secs = ANALYZE_TIMEOUT.as_secs(),
+                        "memory extraction timed out (non-fatal)"
+                    );
+                    return;
+                }
+            };
         if facts.is_empty() {
             return;
         }
@@ -197,10 +248,10 @@ mod tests {
     use peco_core::agent::DynamicContext;
     use peco_core::session::MessageSource;
 
-    /// 假提取器：记录被调用的转录，返回预置事实。
+    /// 假提取器：记录被调用的转录与收到的既有记忆，返回预置事实。
     struct FakeAnalyzer {
         facts: Vec<MemoryFact>,
-        calls: Mutex<Vec<String>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     impl FakeAnalyzer {
@@ -214,12 +265,24 @@ mod tests {
         fn calls(&self) -> usize {
             self.calls.lock().unwrap().len()
         }
+
+        /// 第 `index` 次调用收到的既有记忆（抑制上下文）。
+        fn existing_at(&self, index: usize) -> Vec<String> {
+            self.calls.lock().unwrap()[index].1.clone()
+        }
     }
 
     #[async_trait]
     impl TurnAnalyzer for FakeAnalyzer {
-        async fn analyze(&self, turn_dialogue: &str) -> Result<Vec<MemoryFact>, String> {
-            self.calls.lock().unwrap().push(turn_dialogue.to_string());
+        async fn analyze(
+            &self,
+            turn_dialogue: &str,
+            existing: &[String],
+        ) -> Result<Vec<MemoryFact>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((turn_dialogue.to_string(), existing.to_vec()));
             Ok(self.facts.clone())
         }
     }
@@ -326,6 +389,57 @@ mod tests {
         assert!(sources.contains(&"ppa_profile"));
         assert!(sources.contains(&"ppa_semantic"));
         assert_eq!(analyzer.calls(), 1, "一轮只提取一次");
+    }
+
+    /// 写前检索：库里有记忆时，提取器必须收到既有条目作为抑制上下文 ——
+    /// 没有它，规则 6/7 无从生效，催问类 episodic 会一轮轮自强化。
+    #[tokio::test]
+    async fn analyzer_receives_existing_memories_from_the_library() {
+        let (km, _dir) = memory_kb().await;
+        km.add_text_to_kb(
+            "@private_memory",
+            "memory",
+            "Peco 的 GitHub 仓库地址是 https://github.com/pcfine/Peco",
+            "ppa_semantic",
+        )
+        .await
+        .unwrap();
+        let analyzer = FakeAnalyzer::returning(vec![]);
+
+        MemoryExtractionHook::write_facts(
+            &km,
+            analyzer.as_ref(),
+            &config(),
+            "ws_a",
+            "User: Peco 的 GitHub 仓库地址是什么？\nAssistant: 仍待用户提供\n".into(),
+        )
+        .await;
+
+        assert_eq!(analyzer.calls(), 1, "提取器必须被调用一次");
+        let existing = analyzer.existing_at(0);
+        assert!(!existing.is_empty(), "库内已有记忆时必须检索到抑制上下文");
+    }
+
+    /// 空库给空上下文：检索不报错、提取照常 —— 首轮写入不该被空库挡住。
+    #[tokio::test]
+    async fn empty_library_yields_empty_suppression_context() {
+        let (km, _dir) = memory_kb().await;
+        let analyzer = FakeAnalyzer::returning(vec![]);
+
+        MemoryExtractionHook::write_facts(
+            &km,
+            analyzer.as_ref(),
+            &config(),
+            "ws_a",
+            "User: 你好\n".into(),
+        )
+        .await;
+
+        assert_eq!(analyzer.calls(), 1);
+        assert!(
+            analyzer.existing_at(0).is_empty(),
+            "空库的抑制上下文应为空切片"
+        );
     }
 
     /// 同一句话在两个空间各写一次：必须是两条文档，两边召回各自命中自己的那条。

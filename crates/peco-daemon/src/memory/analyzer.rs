@@ -56,7 +56,15 @@ pub struct MemoryFact {
 #[async_trait]
 pub trait TurnAnalyzer: Send + Sync {
     /// 从本轮对话的纯文本转录中提取记忆；空 `Vec` 表示本轮无可记之事。
-    async fn analyze(&self, turn_dialogue: &str) -> Result<Vec<MemoryFact>, String>;
+    ///
+    /// `existing` 是写前检索到的既有记忆摘要（抑制上下文）：提示词据此跳过
+    /// 已记录的事实与「仍待提供」类矛盾条目。检索失败或库为空时为空切片，
+    /// 提取照常进行 —— 少的是刹车，不是能力。
+    async fn analyze(
+        &self,
+        turn_dialogue: &str,
+        existing: &[String],
+    ) -> Result<Vec<MemoryFact>, String>;
 }
 
 /// 提取器的系统提示词。
@@ -76,6 +84,8 @@ Rules:
 3. Never extract one-off technical Q&A, pure knowledge questions, chitchat, or procedural narration.
 4. When there is nothing worth extracting, output {"facts": []}.
 5. Output JSON only, with no other text or markdown code fence markers.
+6. If an [Existing memories] section is provided, never re-extract a fact it already records, including paraphrased or restated versions of the same fact.
+7. If an [Existing memories] section already provides a value for something, never extract an episodic item saying that thing is still missing or awaiting the user.
 
 Output format:
 {"facts": [{"category": "profile|semantic|episodic", "content": "one-sentence fact"}]}"#;
@@ -103,13 +113,31 @@ impl ModelTurnAnalyzer {
 
 #[async_trait]
 impl TurnAnalyzer for ModelTurnAnalyzer {
-    async fn analyze(&self, turn_dialogue: &str) -> Result<Vec<MemoryFact>, String> {
+    async fn analyze(
+        &self,
+        turn_dialogue: &str,
+        existing: &[String],
+    ) -> Result<Vec<MemoryFact>, String> {
+        // 抑制上下文放 user 段而非 instructions：段落随库内容变化，
+        // 而 instructions 每轮恒定才不额外扰动缓存。
+        let mut user_content = String::new();
+        if !existing.is_empty() {
+            user_content.push_str("[Existing memories]\n");
+            for memory in existing {
+                user_content.push_str("- ");
+                user_content.push_str(memory);
+                user_content.push('\n');
+            }
+            user_content.push('\n');
+        }
+        user_content.push_str(&format!("[Current turn dialogue]\n{turn_dialogue}"));
+
         let request = GenerateRequest {
             model: self.model.clone(),
             instructions: Some(ANALYZER_PROMPT.to_string()),
             input: vec![Arc::new(InputItem::Message {
                 role: Role::User,
-                content: format!("[Current turn dialogue]\n{turn_dialogue}").into(),
+                content: user_content.into(),
             })]
             .into(),
             tools: vec![],
@@ -252,6 +280,24 @@ mod tests {
         );
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].text, "部署状态已切换到灰度");
+    }
+
+    /// 抑制规则是写路径刹车的唯一载体 —— 代码侧只组装管道，跳不跳过矛盾条目
+    /// 全看提示词。规则丢失则自强化循环（每催一轮写一条「仍缺」）无声复发。
+    #[test]
+    fn prompt_blocks_duplicates_and_contradictions_against_existing_memories() {
+        assert!(
+            ANALYZER_PROMPT.contains("[Existing memories]"),
+            "提示词必须提及抑制上下文段，否则规则 6/7 无所指"
+        );
+        assert!(
+            ANALYZER_PROMPT.contains("never re-extract a fact it already records"),
+            "必须禁止重复提取既有事实（含转述）"
+        );
+        assert!(
+            ANALYZER_PROMPT.contains("still missing or awaiting the user"),
+            "既有 semantic 已给值时，必须禁止再写「仍待提供」类 episodic"
+        );
     }
 
     #[test]

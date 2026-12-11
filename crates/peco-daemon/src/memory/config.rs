@@ -13,6 +13,8 @@ pub const ENV_MODEL: &str = "PECO_MEMORY_MODEL";
 pub const ENV_TOP_K: &str = "PECO_MEMORY_TOP_K";
 /// 读路径注入的 token 上限（估算口径，超限整行丢弃）。
 pub const ENV_TOKEN_CAP: &str = "PECO_MEMORY_TOKEN_CAP";
+/// 读路径事实类保底席位（semantic/profile 在 top_k 中的最低占位；0 = 关闭配额）。
+pub const ENV_FACT_SLOTS: &str = "PECO_MEMORY_FACT_SLOTS";
 
 /// 记忆 KB 名（与团队模板保持一致，不开环境变量：它同时是模板里的约定名）。
 pub const KB_NAME: &str = "@private_memory";
@@ -20,6 +22,7 @@ pub const KB_NAME: &str = "@private_memory";
 const DEFAULT_MODEL: &str = "deepseek-flash";
 const DEFAULT_TOP_K: usize = 5;
 const DEFAULT_TOKEN_CAP: usize = 2000;
+const DEFAULT_FACT_SLOTS: usize = 2;
 
 /// 写路径与读路径共享的一份参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +33,13 @@ pub struct MemoryConfig {
     pub kb_name: String,
     /// 提取模型。
     pub model: String,
-    /// 读路径召回条数（检索时按两倍取候选，过滤掉别的空间后再截断）。
+    /// 读路径最终注入的记忆条数（检索候选在召回时按倍数放大，再按本值配额截断）。
     pub top_k: usize,
     /// 读路径注入的 token 上限。
     pub token_cap: usize,
+    /// 事实类（semantic/profile）在 `top_k` 中保底的席位数；`0` = 关闭配额，
+    /// 退回纯 score 序（旧行为）。
+    pub fact_slots: usize,
 }
 
 impl Default for MemoryConfig {
@@ -44,6 +50,7 @@ impl Default for MemoryConfig {
             model: DEFAULT_MODEL.to_string(),
             top_k: DEFAULT_TOP_K,
             token_cap: DEFAULT_TOKEN_CAP,
+            fact_slots: DEFAULT_FACT_SLOTS,
         }
     }
 }
@@ -62,6 +69,7 @@ impl MemoryConfig {
             model: env_string(&get, ENV_MODEL, default.model),
             top_k: env_usize(&get, ENV_TOP_K, default.top_k),
             token_cap: env_usize(&get, ENV_TOKEN_CAP, default.token_cap),
+            fact_slots: env_usize(&get, ENV_FACT_SLOTS, default.fact_slots),
             ..default
         }
     }
@@ -146,8 +154,20 @@ mod tests {
         assert_eq!(config.model, "deepseek-flash");
         assert_eq!(config.top_k, 5);
         assert_eq!(config.token_cap, 2000);
+        assert_eq!(config.fact_slots, 2);
         assert_eq!(config.kb_name, "@private_memory");
         assert!(config.enabled);
+    }
+
+    /// `0` 是合法取值（关闭配额），与「非法回退默认」必须分得开 ——
+    /// 把 0 当非法值回退，用户就再也关不掉配额了。
+    #[test]
+    fn fact_slots_accepts_zero_but_falls_back_on_garbage() {
+        let disabled = MemoryConfig::from_env_with(reader(&[(ENV_FACT_SLOTS, "0")]));
+        assert_eq!(disabled.fact_slots, 0, "0 = 关闭配额，不得回退");
+
+        let garbage = MemoryConfig::from_env_with(reader(&[(ENV_FACT_SLOTS, "two")]));
+        assert_eq!(garbage.fact_slots, DEFAULT_FACT_SLOTS, "非法值回退默认");
     }
 
     #[test]

@@ -47,7 +47,8 @@ Rules:
 2. If there is no existing summary, extract directly from the new conversation;
 3. Keep only factual content useful for future conversation; discard chitchat and procedural narration;
 4. For tool calls keep only conclusions, not command details;
-5. At most 8 items per section, one line each, total length under 500 characters. Write summary content in the same language as the conversation."#;
+5. At most 8 items per section, one line each, total length under 500 characters. Write summary content in the same language as the conversation;
+6. When an "existing summary" is provided, re-check every entry under "Unfinished Items" against the new conversation: drop each entry the new conversation shows as completed, provided, or resolved, and keep only entries that are still open. Never carry an unfinished item forward just because the old summary listed it."#;
 
 /// 收尾报告（撞上 `max_iterations` 上限）的系统提示词。
 ///
@@ -779,6 +780,27 @@ mod tests {
         assert!(
             EPILOGUE_SYSTEM_PROMPT.contains("CANNOT call any tools"),
             "请求已 tools: vec![]，提示词仍须重申，否则模型可能改以叙述口吻继续做事"
+        );
+    }
+
+    /// 「未完成事项」必须能被纠正：旧摘要里的过时待办若在递归合并中原样继承，
+    /// 模型每轮都会读到「还欠着」并据此反复催问。
+    /// 该规则是唯一的刹车 —— 代码侧不解析摘要正文，丢了就无声复发。
+    #[test]
+    fn test_summary_prompt_rechecks_unfinished_items() {
+        assert!(
+            SUMMARY_SYSTEM_PROMPT.contains(r#"re-check every entry under "Unfinished Items""#),
+            "摘要提示词必须要求逐条复核既有 Unfinished Items"
+        );
+        assert!(
+            SUMMARY_SYSTEM_PROMPT.contains("completed, provided, or resolved"),
+            "已解决/已提供的事项必须从 Unfinished Items 移除"
+        );
+        assert!(
+            SUMMARY_SYSTEM_PROMPT.contains(
+                "Never carry an unfinished item forward just because the old summary listed it"
+            ),
+            "禁止无脑继承旧待办 —— 否则纠正轮永远冲不掉过时条目"
         );
     }
 

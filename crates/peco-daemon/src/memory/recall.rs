@@ -7,14 +7,19 @@
 //! 已知限制（接受）：注入落在 instructions 尾部，内容随 query 变化会击穿
 //! provider 前缀缓存；挪到 user 消息前缀需要改 core 的循环，不在本轮范围。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use peco_core::agent::{DynamicContext, estimate_str_tokens};
 use peco_core::knowledge::KnowledgeManager;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::config::MemoryConfig;
+
+/// 候选放大倍数：配额需要在 `top_k` 之外看到「被高相似事项挤下去的事实类」，
+/// 只取 `top_k` 条时配额无从谈起 —— 事实类可能根本不在窗口里。
+const CANDIDATE_MULTIPLIER: usize = 4;
 
 /// 记忆召回读路径。
 pub struct MemoryRecallContext {
@@ -32,11 +37,15 @@ impl MemoryRecallContext {
         }
     }
 
-    /// 本库里与 query 命中的前 `top_k` 条。
+    /// 本库里与 query 命中的候选（按 `top_k` 放大；截断在配额选取时发生）。
     async fn recall(&self, query: &str) -> Vec<knowledge_base::SearchResult> {
         match self
             .km
-            .search_kb(&self.config.kb_name, query, self.config.top_k)
+            .search_kb(
+                &self.config.kb_name,
+                query,
+                self.config.top_k * CANDIDATE_MULTIPLIER,
+            )
             .await
         {
             Ok(hits) => hits,
@@ -60,8 +69,69 @@ impl DynamicContext for MemoryRecallContext {
         if !self.config.enabled {
             return None;
         }
-        let hits = self.recall(query).await;
-        format_memories(&hits, self.config.token_cap)
+        let normalized = normalize_recall_query(query);
+        let hits = self.recall(&normalized).await;
+        // 观测：只记条数与类别分布，不落正文（日志约定）
+        let profile = hits
+            .iter()
+            .filter(|h| h.source_path == "ppa_profile")
+            .count();
+        let semantic = hits
+            .iter()
+            .filter(|h| h.source_path == "ppa_semantic")
+            .count();
+        let episodic = hits
+            .iter()
+            .filter(|h| h.source_path == "ppa_episodic")
+            .count();
+        debug!(
+            ws_id = %self.ws_id,
+            hits = hits.len(),
+            profile,
+            semantic,
+            episodic,
+            "memory recall candidates"
+        );
+        format_memories(
+            &hits,
+            self.config.top_k,
+            self.config.fact_slots,
+            self.config.token_cap,
+        )
+    }
+}
+
+/// 查询整形：`[peco-wake]` 回执不整段当召回查询。
+///
+/// 回执是台账渲染（头部 + `- task=` 元数据行），字段名与 id 占满文本、与用户
+/// 真实问题几乎不相似 —— 整段拿去检索会让高相似的事项类记忆霸榜。剥掉头部与
+/// 元数据，只留各项 `digest=` 正文；剥不出正文时退回原查询（整形只该变好，
+/// 不该把查询变没）。
+fn normalize_recall_query(query: &str) -> Cow<'_, str> {
+    if !query.starts_with("[peco-wake]") {
+        return Cow::Borrowed(query);
+    }
+    let mut digests: Vec<&str> = Vec::new();
+    for line in query.lines() {
+        let Some(rest) = line.strip_prefix("- task=") else {
+            continue;
+        };
+        // 行格式：`<task_id> state=… target=… dir=… digest=<正文> full=<full|digest>`。
+        // 正文是一行化的人话、可能自带 ` full=` 字样，所以从右侧剥尾部字段。
+        let Some(after_digest) = rest.split_once(" digest=").map(|(_, body)| body) else {
+            continue;
+        };
+        if let Some((digest, _)) = after_digest.rsplit_once(" full=") {
+            let digest = digest.trim();
+            if !digest.is_empty() {
+                digests.push(digest);
+            }
+        }
+    }
+    if digests.is_empty() {
+        Cow::Borrowed(query)
+    } else {
+        Cow::Owned(digests.join("\n"))
     }
 }
 
@@ -75,18 +145,60 @@ fn category_label(source_path: &str) -> &'static str {
     }
 }
 
-/// 格式化为注入文本；超出 token 上限时整行丢弃。
+/// 事实类 source —— 配额的保底对象（与 `category_label` 同一套前缀约定）。
+fn is_fact_source(source_path: &str) -> bool {
+    matches!(source_path, "ppa_semantic" | "ppa_profile")
+}
+
+/// 分类配额选取：先给事实类保底 ≤`fact_slots` 席，余量按候选原序
+/// （检索 score 降序）补齐；`fact_slots = 0` 退回纯 score 序（旧行为）。
+///
+/// 配额存在的理由：事项（episodic）与回执类长查询天然高相似、纯 score 序里
+/// 霸榜，孤立的事实挤不进 `top_k` —— 读不到的记忆等于没记。选取结果按原序
+/// 排回，展示与 token_cap 的优先级仍是 score 序。
+fn select_with_quota(
+    results: &[knowledge_base::SearchResult],
+    top_k: usize,
+    fact_slots: usize,
+) -> Vec<&knowledge_base::SearchResult> {
+    let fact_quota = fact_slots.min(top_k);
+    let mut selected: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| is_fact_source(&result.source_path))
+        .take(fact_quota)
+        .map(|(index, _)| index)
+        .collect();
+    for index in 0..results.len() {
+        if selected.len() >= top_k {
+            break;
+        }
+        if !selected.contains(&index) {
+            selected.push(index);
+        }
+    }
+    selected.sort_unstable();
+    selected.into_iter().map(|index| &results[index]).collect()
+}
+
+/// 配额选取 + 格式化为注入文本；超出 token 上限时整行丢弃。
 ///
 /// 整行而不是截断：半条记忆比没有记忆更容易误导模型。返回 `None` 表示没有
 /// 可注入的内容。
-fn format_memories(results: &[knowledge_base::SearchResult], token_cap: usize) -> Option<String> {
+fn format_memories(
+    results: &[knowledge_base::SearchResult],
+    top_k: usize,
+    fact_slots: usize,
+    token_cap: usize,
+) -> Option<String> {
     const HEADER: &str = "关于用户的相关记忆:";
     if results.is_empty() {
         return None;
     }
-    let mut lines: Vec<String> = Vec::with_capacity(results.len());
+    let selected = select_with_quota(results, top_k, fact_slots);
+    let mut lines: Vec<String> = Vec::with_capacity(selected.len());
     let mut total = estimate_str_tokens(HEADER);
-    for result in results {
+    for result in selected {
         let snippet = result.snippet.trim();
         if snippet.is_empty() {
             continue;
@@ -200,8 +312,31 @@ mod tests {
 
     #[test]
     fn formatting_respects_the_token_cap() {
-        let hit = |snippet: &str, source: &str| knowledge_base::SearchResult {
-            document_id: "d".into(),
+        let results = vec![
+            hit("第一条记忆内容", "ppa_profile"),
+            hit("第二条记忆内容", "ppa_semantic"),
+            hit("第三条记忆内容", "ppa_episodic"),
+        ];
+
+        let all = format_memories(&results, 5, 2, 10_000).unwrap();
+        assert_eq!(all.lines().count(), 4, "标题 + 3 行");
+        assert!(all.contains("- [偏好] 第一条记忆内容"));
+        assert!(all.contains("- [事实] 第二条记忆内容"));
+        assert!(all.starts_with("关于用户的相关记忆:"));
+
+        assert!(
+            format_memories(&results, 5, 2, 1).is_none(),
+            "一行都放不下时返回 None"
+        );
+        let partial = format_memories(&results, 5, 2, 20).unwrap();
+        let lines = partial.lines().count();
+        assert!((2..=3).contains(&lines), "cap=20 应留 1~2 行，实际 {lines}");
+    }
+
+    /// 构造一条按 score 降序排列的候选（向量序 = 分数序）。
+    fn hit(snippet: &str, source: &str) -> knowledge_base::SearchResult {
+        knowledge_base::SearchResult {
+            document_id: format!("d_{snippet}"),
             title: "t".into(),
             snippet: snippet.into(),
             score: 1.0,
@@ -209,25 +344,129 @@ mod tests {
             match_sources: vec![],
             confidence: knowledge_base::ConfidenceLevel::High,
             diagnostic: None,
-        };
+        }
+    }
+
+    /// 配额核心：事实类在纯 score 序里被高相似事项挤出 top_k 时必须仍有席位；
+    /// `fact_slots = 0` 一键退回旧行为（纯 score 序）。
+    #[test]
+    fn quota_reserves_fact_seats_and_zero_disables_it() {
         let results = vec![
-            hit("第一条记忆内容", "ppa_profile"),
-            hit("第二条记忆内容", "ppa_semantic"),
-            hit("第三条记忆内容", "ppa_episodic"),
+            hit("催问 GitHub URL", "ppa_episodic"),
+            hit("二维码仍待提供", "ppa_episodic"),
+            hit("logo 矢量件仍待提供", "ppa_episodic"),
+            hit(
+                "Peco 的 GitHub 仓库地址是 https://github.com/pcfine/Peco",
+                "ppa_semantic",
+            ),
         ];
 
-        let all = format_memories(&results, 10_000).unwrap();
-        assert_eq!(all.lines().count(), 4, "标题 + 3 行");
-        assert!(all.contains("- [偏好] 第一条记忆内容"));
-        assert!(all.contains("- [事实] 第二条记忆内容"));
-        assert!(all.starts_with("关于用户的相关记忆:"));
+        let without = select_with_quota(&results, 3, 0);
+        assert_eq!(without.len(), 3);
+        assert!(
+            without.iter().all(|r| r.source_path == "ppa_episodic"),
+            "fact_slots=0 必须退回纯 score 序（旧行为）"
+        );
+
+        let with = select_with_quota(&results, 3, 2);
+        assert_eq!(with.len(), 3, "总量仍受 top_k 约束");
+        assert!(
+            with.iter().any(|r| r.source_path == "ppa_semantic"),
+            "semantic 必须占到保底席位"
+        );
+        // 选取后按原序排回：展示与 token_cap 仍是 score 序
+        let semantic_pos = with
+            .iter()
+            .position(|r| r.source_path == "ppa_semantic")
+            .unwrap();
+        assert_eq!(semantic_pos, 3 - 1, "semantic 按原 score 序落在末位");
+    }
+
+    /// 配额与 token_cap 的交互：条数先由 top_k/配额定，行数再受 cap 削减；
+    /// cap 极小时返回 None 而不是炸出半行。
+    #[test]
+    fn quota_and_token_cap_compose_without_panicking() {
+        let results = vec![
+            hit("事项一", "ppa_episodic"),
+            hit("事项二", "ppa_episodic"),
+            hit("事实一条", "ppa_semantic"),
+        ];
+
+        let bounded = format_memories(&results, 3, 2, 10_000).unwrap();
+        assert_eq!(bounded.lines().count(), 4, "标题 + top_k 行");
+        assert!(bounded.contains("[事实]"), "配额保住的事实要出现在注入文本");
 
         assert!(
-            format_memories(&results, 1).is_none(),
-            "一行都放不下时返回 None"
+            format_memories(&results, 3, 2, 1).is_none(),
+            "cap 极小时返回 None，不截断出半行"
         );
-        let partial = format_memories(&results, 20).unwrap();
-        let lines = partial.lines().count();
-        assert!((2..=3).contains(&lines), "cap=20 应留 1~2 行，实际 {lines}");
+    }
+
+    /// 端到端：库里 1 条事实 + 多条与查询高相似的事项，事实不得被挤出注入文本。
+    #[tokio::test]
+    async fn quota_keeps_a_lone_fact_injected_among_similar_episodics() {
+        let (km, _dir) = memory_kb().await;
+        seed(
+            &km,
+            "ws_a",
+            "Peco 的 GitHub 仓库地址是 https://github.com/pcfine/Peco",
+            "ppa_semantic",
+        )
+        .await;
+        seed(&km, "ws_a", "GitHub URL 仍待用户提供", "ppa_episodic").await;
+        seed(&km, "ws_a", "二维码仍待用户提供", "ppa_episodic").await;
+        seed(&km, "ws_a", "logo 矢量件仍待用户提供", "ppa_episodic").await;
+
+        let out = MemoryRecallContext::new(Arc::clone(&km), config(), "ws_a")
+            .query("哪些事项仍待用户提供？GitHub URL 二维码")
+            .await
+            .expect("库非空必须注入");
+
+        assert!(
+            out.contains("github.com/pcfine/Peco"),
+            "孤立事实不得被事项洪流挤出: {out}"
+        );
+        assert!(out.contains("[事实]"), "事实类以「事实」标签注入: {out}");
+    }
+
+    /// wake 回执整段当查询词时元数据字段会稀释相似度；整形取 digest 正文后仍召回。
+    #[tokio::test]
+    async fn a_wake_receipt_query_is_shaped_and_still_recalls() {
+        let (km, _dir) = memory_kb().await;
+        seed(&km, "ws_a", "重构完成，12 个测试通过", "ppa_episodic").await;
+
+        let wake = "[peco-wake] 后台任务结果（1 项）\n\
+                    - task=t-1 state=completed target=ws_a dir=/tmp/work \
+                    digest=重构完成，12 个测试通过 full=digest";
+        let out = MemoryRecallContext::new(Arc::clone(&km), config(), "ws_a")
+            .query(wake)
+            .await
+            .expect("整形后的 digest 正文必须召回记忆");
+        assert!(out.contains("重构完成，12 个测试通过"), "{out}");
+    }
+
+    /// 整形纯函数：wake 剥成 digest 正文；普通查询原样；剥不出正文退回原文。
+    #[test]
+    fn wake_queries_are_shaped_to_digest_bodies() {
+        let wake = "[peco-wake] 后台任务结果（2 项）\n\
+                    - task=t-1 state=completed target=ws_a dir=/tmp/work digest=重构完成，12 个测试通过 full=digest\n\
+                    - task=t-2 state=failed target=ws_b dir=/tmp/other digest=编译错误 full=digest";
+        let shaped = normalize_recall_query(wake);
+        assert!(!shaped.contains("[peco-wake]"), "头部必须剥掉: {shaped}");
+        assert!(!shaped.contains("task="), "元数据必须剥掉: {shaped}");
+        assert!(!shaped.contains("state="), "状态字段不得残留: {shaped}");
+        assert!(shaped.contains("重构完成，12 个测试通过"), "{shaped}");
+        assert!(shaped.contains("编译错误"), "{shaped}");
+
+        let plain = "用户的主开发语言是什么";
+        assert_eq!(normalize_recall_query(plain), plain, "普通查询原样通过");
+
+        let empty_digest = "[peco-wake] 后台任务结果（1 项）\n\
+                            - task=t-1 state=completed target=ws dir=/x digest= full=digest";
+        assert_eq!(
+            normalize_recall_query(empty_digest),
+            empty_digest,
+            "剥不出正文时退回原查询，不能把查询变没"
+        );
     }
 }
