@@ -203,7 +203,6 @@ export function TeamConfigPanel({
                     id={`team-tab-${item}`}
                     aria-controls={`team-panel-${item}`}
                     aria-selected={active}
-                    title={TAB_LABELS[item]}
                     aria-label={TAB_LABELS[item]}
                     onClick={() => setTab(item)}
                     className={cn(

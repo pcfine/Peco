@@ -252,7 +252,6 @@ export function SkillFileTree({
         }}
         onFocus={() => setFocusKey("skill-md")}
         onClick={onOpenSkillMd}
-        title="SKILL.md（当前文档）"
         className={cn(
           "relative mx-2 flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium",
           "outline-hidden focus-visible:ring-2 focus-visible:ring-ring/60",

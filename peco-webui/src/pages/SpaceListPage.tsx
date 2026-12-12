@@ -125,7 +125,7 @@ function SpaceRow({
           type="button"
           onClick={close.close}
           disabled={!closable}
-          title={closeHint}
+          title={closable ? undefined : closeHint}
           aria-label={`关闭空间 ${name}`}
           className="grid h-6 shrink-0 place-items-center rounded-sm bg-line/60 px-2 text-caption font-medium text-ink-muted transition-colors duration-[120ms] enabled:hover:bg-line enabled:hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
         >
