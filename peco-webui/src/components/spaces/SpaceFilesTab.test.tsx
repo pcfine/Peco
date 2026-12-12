@@ -1,10 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SpaceFilesTab } from "@/components/spaces/SpaceFilesTab";
 import { SPACE_FILES_POLL_MS } from "@/queries/spaceDetail";
 import { FILE_HIGHLIGHT_MS } from "@/lib/filesSnapshot";
-import type { SpaceFileEntry, SpaceFilesResponse } from "@/types/daemon";
+import type {
+  SpaceFileContent,
+  SpaceFileEntry,
+  SpaceFilesResponse,
+} from "@/types/daemon";
 
 // 文件面板的自动刷新：可见时轮询、隐藏时停、新条目高亮到点自己消退。
 // 数据层换成可控的假后端，因为要断言的正是「重取之后界面变了什么」。
@@ -19,6 +30,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/api/spaces", () => ({
   spaceFiles: (wsId: string, options: { path?: string }) =>
     mocks.files(wsId, options),
+  spaceFileContentUrl: (
+    wsId: string,
+    path: string,
+    options: { download?: boolean; rev?: string } = {},
+  ) => {
+    const params = [`path=${encodeURIComponent(path)}`];
+    if (options.download) params.push("download=1");
+    if (options.rev) params.push(`v=${encodeURIComponent(options.rev)}`);
+    return `/api/spaces/${wsId}/files/content?${params.join("&")}`;
+  },
   getSpace: async () => {
     throw new Error("文件面板用不到空间详情");
   },
@@ -85,6 +106,15 @@ function renderTab(props: FilesTabProps = {}) {
 async function settle(): Promise<void> {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** jsdom 不给 video/audio 算隐式 role，只能等标签出现。 */
+async function waitForTag(tag: "video" | "audio"): Promise<HTMLElement> {
+  return waitFor(() => {
+    const found = document.querySelector(tag);
+    if (!found) throw new Error(`<${tag}> 未出现`);
+    return found as HTMLElement;
   });
 }
 
@@ -298,5 +328,144 @@ describe("SpaceFilesTab 返回目录", () => {
 
     fireEvent.click(back);
     expect(screen.queryByRole("button", { name: "返回目录" })).toBeNull();
+  });
+});
+
+describe("SpaceFilesTab 媒体预览", () => {
+  beforeEach(() => {
+    mocks.files.mockReset();
+  });
+
+  function fileResponse(
+    path: string,
+    overrides: Partial<SpaceFileContent> = {},
+  ): SpaceFileContent {
+    return {
+      path,
+      kind: "file",
+      size_bytes: 10,
+      truncated: false,
+      binary: true,
+      mime: "application/octet-stream",
+      modified_at: "2026-12-12 08:00:00",
+      ...overrides,
+    };
+  }
+
+  function mockTreeWith(file: SpaceFileContent) {
+    mocks.files.mockImplementation(async (_wsId, options) =>
+      options.path === file.path
+        ? file
+        : listing([entry({ name: file.path.split("/").pop() ?? "" })]),
+    );
+  }
+
+  it("图片走 <img>，src 带 size+mtime 版本参数", async () => {
+    mockTreeWith(
+      fileResponse("photo.png", { mime: "image/png", size_bytes: 42 }),
+    );
+    renderTab();
+
+    fireEvent.click(await screen.findByText("photo.png"));
+    const img = await screen.findByRole("img", { name: "photo.png" });
+    expect(img.getAttribute("src")).toContain(
+      "/api/spaces/ws_a/files/content?path=photo.png",
+    );
+    expect(img.getAttribute("src")).toContain(
+      `v=${encodeURIComponent("42-2026-12-12 08:00:00")}`,
+    );
+    expect(screen.queryByText("这是二进制文件，不在这里渲染。")).toBeNull();
+  });
+
+  it("视频与音频渲染对应控件", async () => {
+    mockTreeWith(fileResponse("clip.mp4", { mime: "video/mp4" }));
+    renderTab();
+
+    fireEvent.click(await screen.findByText("clip.mp4"));
+    // jsdom 不给 video/audio 计算隐式 role，按标签查
+    const video = await waitForTag("video");
+    expect(video.hasAttribute("controls")).toBe(true);
+    expect(video.getAttribute("src")).toContain("files/content?path=clip.mp4");
+  });
+
+  it("音频文件渲染 <audio controls>", async () => {
+    mockTreeWith(fileResponse("song.mp3", { mime: "audio/mpeg" }));
+    renderTab();
+
+    fireEvent.click(await screen.findByText("song.mp3"));
+    const audio = await waitForTag("audio");
+    expect(audio.hasAttribute("controls")).toBe(true);
+    expect(audio.getAttribute("src")).toContain("files/content?path=song.mp3");
+  });
+
+  it("媒体加载失败回落到二进制文案", async () => {
+    mockTreeWith(fileResponse("photo.png", { mime: "image/png" }));
+    renderTab();
+
+    fireEvent.click(await screen.findByText("photo.png"));
+    const img = await screen.findByRole("img", { name: "photo.png" });
+    fireEvent.error(img);
+
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(
+      screen.getByText("这是二进制文件，不在这里渲染。"),
+    ).toBeInTheDocument();
+  });
+
+  it("非媒体二进制只给文案，不渲染任何媒体元素", async () => {
+    mockTreeWith(
+      fileResponse("data.bin", { mime: "application/octet-stream" }),
+    );
+    renderTab();
+
+    fireEvent.click(await screen.findByText("data.bin"));
+    expect(
+      await screen.findByText("这是二进制文件，不在这里渲染。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(document.querySelector("video")).toBeNull();
+    expect(document.querySelector("audio")).toBeNull();
+  });
+
+  it("svg 是 octet-stream：走文本分支，不出现 <img>", async () => {
+    mockTreeWith(
+      fileResponse("logo.svg", {
+        mime: "application/octet-stream",
+        binary: false,
+        text: "<svg></svg>",
+      }),
+    );
+    renderTab();
+
+    fireEvent.click(await screen.findByText("logo.svg"));
+    expect(await screen.findByText("<svg></svg>")).toBeInTheDocument();
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("切到文本文件后旧图不残留（placeholder 不串台）", async () => {
+    mocks.files.mockImplementation(async (_wsId, options) => {
+      if (options.path === "photo.png")
+        return fileResponse("photo.png", { mime: "image/png" });
+      if (options.path === "a.txt")
+        return fileResponse("a.txt", {
+          binary: false,
+          text: "hello",
+          mime: "text/plain",
+        });
+      return listing([
+        entry({ name: "photo.png" }),
+        entry({ name: "a.txt" }),
+      ]);
+    });
+    renderTab();
+
+    fireEvent.click(await screen.findByText("photo.png"));
+    expect(await screen.findByRole("img", { name: "photo.png" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回目录" }));
+    fireEvent.click(await screen.findByText("a.txt"));
+
+    expect(await screen.findByText("hello")).toBeInTheDocument();
+    expect(screen.queryByRole("img")).toBeNull();
   });
 });

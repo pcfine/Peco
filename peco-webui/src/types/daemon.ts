@@ -371,6 +371,9 @@ export interface SpaceFileContent {
   text?: string;
   truncated: boolean;
   binary: boolean;
+  /** `/files/content` 内联返回的 Content-Type（服务端白名单收窄后），据它选 img/video/audio 分支 */
+  mime?: string;
+  modified_at?: string;
 }
 
 export type SpaceFilesResponse = SpaceDirListing | SpaceFileContent;

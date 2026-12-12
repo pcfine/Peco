@@ -92,6 +92,10 @@ pub fn router(state: AppState) -> Router {
             post(space_conversation::clear),
         )
         .route("/api/spaces/{ws_id}/files", get(space_files::browse))
+        .route(
+            "/api/spaces/{ws_id}/files/content",
+            get(space_files::content),
+        )
         // 记忆浏览：`documents` 是静态段，与 `{doc_id}` 子树不重叠（前者四段、后者五段）。
         .route(
             "/api/spaces/{ws_id}/memory/documents",

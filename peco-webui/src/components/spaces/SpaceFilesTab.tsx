@@ -8,6 +8,7 @@ import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { SPACE_FILES_POLL_MS, useSpaceFiles } from "@/queries/spaceDetail";
+import { spaceFileContentUrl } from "@/api/spaces";
 import { errorText } from "@/lib/api";
 import {
   diffEntries,
@@ -102,8 +103,26 @@ export function SpaceFilesTab({
 
   const dirData =
     listing.data && "entries" in listing.data ? listing.data : null;
-  const fileData = preview.data && "kind" in preview.data ? preview.data : null;
+  // placeholderData 会把上一个文件的 FileView 挂到新 queryKey 下：不按 path
+  // 过滤就会闪旧文本、甚至把旧图挂到新文件名上。
+  const fileData =
+    preview.data && "kind" in preview.data && preview.data.path === openPath
+      ? preview.data
+      : null;
   const openName = openPath?.split("/").pop() ?? "";
+  const mediaMime = fileData?.binary ? (fileData.mime ?? "") : "";
+  const mediaKind = /^(image|video|audio)\//.test(mediaMime)
+    ? (mediaMime.split("/")[0] as "image" | "video" | "audio")
+    : null;
+  // size+mtime 双参击穿：文件真变了换 URL 强制重取，没变则 URL 稳定走缓存。
+  const mediaSrc =
+    openPath != null && fileData != null
+      ? spaceFileContentUrl(wsId, openPath, {
+          rev: `${fileData.size_bytes}-${fileData.modified_at ?? ""}`,
+        })
+      : "";
+  // 加载失败的媒体回落到二进制文案；错误按 src 记，换文件不残留。
+  const [mediaErrorSrc, setMediaErrorSrc] = useState<string | null>(null);
 
   // 每个目录的上一份指纹与当前高亮。指纹留在 ref 里：它只用于比对，
   // 变了不必重渲染；高亮本身进 state，因为到期要换掉界面。
@@ -283,12 +302,47 @@ export function SpaceFilesTab({
               {preview.error && (
                 <ErrorBanner message={errorText(preview.error)} />
               )}
-              {preview.isPending && <Skeleton className="h-16 w-full" />}
-              {fileData?.binary && (
-                <p className="max-w-narrow text-sm text-ink-muted">
-                  这是二进制文件，不在这里渲染。
-                </p>
+              {(preview.isPending || (fileData === null && !preview.error)) && (
+                <Skeleton className="h-16 w-full" />
               )}
+              {mediaKind !== null && mediaSrc !== "" && (
+                <div className="flex min-h-0 justify-center">
+                  {mediaKind === "image" && mediaErrorSrc !== mediaSrc && (
+                    <img
+                      key={mediaSrc}
+                      src={mediaSrc}
+                      alt={openName}
+                      onError={() => setMediaErrorSrc(mediaSrc)}
+                      className="max-h-[70vh] max-w-full rounded-md object-contain"
+                    />
+                  )}
+                  {mediaKind === "video" && mediaErrorSrc !== mediaSrc && (
+                    <video
+                      key={mediaSrc}
+                      src={mediaSrc}
+                      controls
+                      preload="metadata"
+                      onError={() => setMediaErrorSrc(mediaSrc)}
+                      className="max-h-[70vh] max-w-full"
+                    />
+                  )}
+                  {mediaKind === "audio" && mediaErrorSrc !== mediaSrc && (
+                    <audio
+                      key={mediaSrc}
+                      src={mediaSrc}
+                      controls
+                      onError={() => setMediaErrorSrc(mediaSrc)}
+                      className="w-full max-w-lg"
+                    />
+                  )}
+                </div>
+              )}
+              {(mediaKind === null || mediaErrorSrc === mediaSrc) &&
+                fileData?.binary && (
+                  <p className="max-w-narrow text-sm text-ink-muted">
+                    这是二进制文件，不在这里渲染。
+                  </p>
+                )}
               {fileData?.text !== undefined &&
                 (openName.endsWith(".md") ? (
                   <MarkdownRenderer content={fileData.text} />

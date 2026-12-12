@@ -19,6 +19,7 @@ use crate::auth::LocalUser;
 use crate::db::artifacts as db_artifacts;
 use crate::db::artifacts::ArtifactRow;
 use crate::db::conversations;
+use crate::media::{inline_mime, rfc5987_encode};
 use crate::state::AppState;
 
 /// 内联返回。
@@ -112,100 +113,4 @@ async fn serve(
     }
 
     Ok(res.into_response())
-}
-
-/// 内联返回的类型白名单。
-///
-/// skill 脚本可以声明任意 MIME：`text/html` 或 `image/svg+xml` 在同源内联返回
-/// 就是存储型 XSS。名单外的类型一律降级为 `application/octet-stream`，
-/// 浏览器只会下载不会渲染。文档类（PDF/文本）要预览时再单独放开。
-fn inline_mime(mime: &str) -> &'static str {
-    // 先截掉参数：`video/mp4; codecs=avc1` 是完全合法的声明，不能因为带参数
-    // 就降级成二进制流（那样 <video> 永远播不了）。
-    let base = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "image/jpeg" => "image/jpeg",
-        "image/png" => "image/png",
-        "image/webp" => "image/webp",
-        "image/gif" => "image/gif",
-        "image/avif" => "image/avif",
-        "image/bmp" => "image/bmp",
-        "image/heic" => "image/heic",
-        "video/mp4" => "video/mp4",
-        "video/webm" => "video/webm",
-        "video/quicktime" => "video/quicktime",
-        "video/x-matroska" => "video/x-matroska",
-        "audio/mpeg" => "audio/mpeg",
-        "audio/mp4" | "audio/x-m4a" => "audio/mp4",
-        "audio/wav" | "audio/x-wav" => "audio/wav",
-        "audio/ogg" => "audio/ogg",
-        "audio/webm" => "audio/webm",
-        _ => "application/octet-stream",
-    }
-}
-
-/// RFC 5987 `attr-char` 之外一律百分号编码（中文标题走 `filename*=UTF-8''`）。
-fn rfc5987_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.as_bytes() {
-        let c = *byte as char;
-        let allowed = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '!' | '#' | '$' | '&' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~'
-            );
-        if allowed {
-            out.push(c);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inline_mime_rejects_renderable_active_content() {
-        // 脚本可声明任意 MIME —— 这两种在同源内联就是存储型 XSS
-        assert_eq!(inline_mime("text/html"), "application/octet-stream");
-        assert_eq!(inline_mime("image/svg+xml"), "application/octet-stream");
-        assert_eq!(
-            inline_mime("application/javascript"),
-            "application/octet-stream"
-        );
-        // 媒体保留，大小写与空白不影响
-        assert_eq!(inline_mime("Image/JPEG"), "image/jpeg");
-        assert_eq!(inline_mime(" video/mp4 "), "video/mp4");
-        assert_eq!(inline_mime("audio/mpeg"), "audio/mpeg");
-        // 带参数与常见变体不能被误拦
-        assert_eq!(inline_mime("video/mp4; codecs=avc1,mp4a"), "video/mp4");
-        assert_eq!(inline_mime("audio/webm"), "audio/webm");
-        assert_eq!(inline_mime("audio/x-wav"), "audio/wav");
-        assert_eq!(inline_mime("image/avif"), "image/avif");
-    }
-
-    #[test]
-    fn encodes_non_ascii_title() {
-        let encoded = rfc5987_encode("红狐狸.jpg");
-        assert!(encoded.is_ascii(), "must be ASCII header-safe: {encoded}");
-        assert!(encoded.starts_with("%E7%BA%A2"));
-        assert!(encoded.ends_with(".jpg"));
-    }
-
-    #[test]
-    fn keeps_attr_chars_and_encodes_spaces() {
-        assert_eq!(rfc5987_encode("a-b_c.d~e"), "a-b_c.d~e");
-        assert_eq!(rfc5987_encode("a b"), "a%20b");
-        // 分号与引号会破坏 header 语义，必须编码
-        assert_eq!(rfc5987_encode("a;b"), "a%3Bb");
-        assert_eq!(rfc5987_encode("a\"b"), "a%22b");
-    }
 }

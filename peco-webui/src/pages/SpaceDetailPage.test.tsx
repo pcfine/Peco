@@ -211,6 +211,16 @@ vi.mock("@/api/spaces", () => {
     spaceMemoryDocuments: async () => ({ total: 0, items: [] }),
     spaceArtifacts: async () => ({ items: [], total: 0 }),
     closeSpace: async () => ({ stopped: true }),
+    spaceFileContentUrl: (
+      wsId: string,
+      path: string,
+      options: { download?: boolean; rev?: string } = {},
+    ) => {
+      const params = [`path=${encodeURIComponent(path)}`];
+      if (options.download) params.push("download=1");
+      if (options.rev) params.push(`v=${encodeURIComponent(options.rev)}`);
+      return `/api/spaces/${wsId}/files/content?${params.join("&")}`;
+    },
   };
 });
 

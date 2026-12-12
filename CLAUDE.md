@@ -183,7 +183,7 @@ peco-webui (React 19 前端，独立工程；产物由 daemon 同源托管，或
 
 **HTTP 路由**（[crates/peco-daemon/src/http/mod.rs](crates/peco-daemon/src/http/mod.rs)）：
 - 认证：`/api/auth/{status,register,login,logout,password}`
-- 空间：`/api/spaces`（list/create）、`/api/spaces/{ws_id}`（detail/update/delete）、`/api/spaces/trash`、`/api/spaces/{ws_id}/{restore,close,open}`、`/api/spaces/{ws_id}/tasks`、`/tasks/live`、`/tasks/{task_id}/stream`、`/tasks/{task_id}/cancel`、`/api/spaces/{ws_id}/{artifacts,files,overview}`、`/api/spaces/{ws_id}/conversation/{ensure,clear}`、`/api/spaces/{ws_id}/memory/documents[/{doc_id}]`
+- 空间：`/api/spaces`（list/create）、`/api/spaces/{ws_id}`（detail/update/delete）、`/api/spaces/trash`、`/api/spaces/{ws_id}/{restore,close,open}`、`/api/spaces/{ws_id}/tasks`、`/tasks/live`、`/tasks/{task_id}/stream`、`/tasks/{task_id}/cancel`、`/api/spaces/{ws_id}/{artifacts,files,overview}`、`/api/spaces/{ws_id}/files/content`（媒体取流，Range/内联白名单）、`/api/spaces/{ws_id}/conversation/{ensure,clear}`、`/api/spaces/{ws_id}/memory/documents[/{doc_id}]`
 - 团队：`/api/teams`、`/api/teams/{team_id}`（detail/update/delete）
 - Provider：系统层 `/api/providers[/{name}][/test]` + `/types`；团队层 `/api/teams/{team_id}/providers[/{name}][/test]`
 - 定时：`/api/schedules[/preview][/{id}][/{id}/run][/{id}/runs]`

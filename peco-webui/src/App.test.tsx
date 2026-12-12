@@ -71,6 +71,16 @@ vi.mock("@/api/spaces", () => ({
   cancelSpaceTask: async () => ({ cancelled: true }),
   spaceArtifacts: async () => ({ items: [], total: 0 }),
   spaceFiles: async () => ({ path: "", entries: [], truncated: false }),
+  spaceFileContentUrl: (
+    wsId: string,
+    path: string,
+    options: { download?: boolean; rev?: string } = {},
+  ) => {
+    const params = [`path=${encodeURIComponent(path)}`];
+    if (options.download) params.push("download=1");
+    if (options.rev) params.push(`v=${encodeURIComponent(options.rev)}`);
+    return `/api/spaces/${wsId}/files/content?${params.join("&")}`;
+  },
   ensureSpaceConversation: mocks.ensure,
   closeSpace: async () => ({ stopped: true }),
   // 冒烟用的空间本来就是 open：自动打开不会发这一枪，但入口得在。

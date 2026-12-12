@@ -177,6 +177,23 @@ export async function spaceFiles(
 }
 
 /**
+ * 二进制取流地址：`<img>`/`<video>`/`<audio>` 的 src 直接指向它，不走 axios。
+ *
+ * `rev` 是 size+mtime 拼的版本参数：文件变了就换 URL 强制重取，没变则 URL
+ * 稳定，浏览器走缓存/304，不随轮询重下。
+ */
+export function spaceFileContentUrl(
+  wsId: string,
+  path: string,
+  options: { download?: boolean; rev?: string } = {},
+): string {
+  const params = [`path=${encodeURIComponent(path)}`];
+  if (options.download) params.push("download=1");
+  if (options.rev) params.push(`v=${encodeURIComponent(options.rev)}`);
+  return `/api/spaces/${encodeURIComponent(wsId)}/files/content?${params.join("&")}`;
+}
+
+/**
  * 按 id 打开一个已索引的空间；已打开就原样返回。
  *
  * 路径里已经带 `ws_id`，请求体与 `X-Peco-Space` 都不需要 —— 要开的就是它自己。

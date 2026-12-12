@@ -72,6 +72,16 @@ vi.mock("@/api/spaces", () => ({
   cancelSpaceTask: async () => ({ cancelled: true }),
   spaceFiles: (wsId: string, options: { path?: string }) =>
     mocks.files(wsId, options),
+  spaceFileContentUrl: (
+    wsId: string,
+    path: string,
+    options: { download?: boolean; rev?: string } = {},
+  ) => {
+    const params = [`path=${encodeURIComponent(path)}`];
+    if (options.download) params.push("download=1");
+    if (options.rev) params.push(`v=${encodeURIComponent(options.rev)}`);
+    return `/api/spaces/${wsId}/files/content?${params.join("&")}`;
+  },
   // 右栏的「记忆」模式在挂载时就会取清单；这里给空列表，本文件测的是面板装配。
   spaceMemoryDocuments: async () => ({ total: 0, items: [] }),
   spaceArtifacts: async () => ({ items: [], total: 0 }),

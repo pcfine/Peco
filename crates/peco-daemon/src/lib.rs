@@ -18,6 +18,7 @@ pub mod file_watcher;
 pub mod http;
 pub mod knowledge;
 pub mod mcp_config;
+pub mod media;
 pub mod memory;
 pub mod provider;
 pub mod schedule;
